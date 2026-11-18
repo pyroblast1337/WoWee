@@ -10,6 +10,7 @@
 #include <vector>
 #include <functional>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <mutex>
 
@@ -383,6 +384,15 @@ private:
     VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
     uint32_t gpuVendorId_ = 0;
     char gpuName_[256] = {};
+
+    // The device selectPhysicalDevice chose, as the log names it, and the
+    // WOWEE_GPU advice for when start-up then fails on it: initialize() logs
+    // both with the step that failed.
+    std::string chosenGpu_;
+    std::string chosenGpuAdvice_;
+    // Why the last creation of the device, allocator or swapchain failed: the
+    // vk-bootstrap error or VkResult, for initialize() to repeat.
+    std::string failureDetail_;
 
     VkQueue graphicsQueue = VK_NULL_HANDLE;
     VkQueue presentQueue = VK_NULL_HANDLE;

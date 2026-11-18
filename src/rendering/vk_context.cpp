@@ -3,6 +3,7 @@
 #include <thread>
 #include <mutex>
 #include "rendering/vk_context.hpp"
+#include "rendering/gpu_select.hpp"
 
 #include <fstream>
 #include "rendering/vk_utils.hpp"
@@ -12,6 +13,7 @@
 #include <SDL3/SDL_vulkan.h>
 #include <imgui_impl_vulkan.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
@@ -82,6 +84,33 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     return VK_FALSE;
 }
 
+// The name of a VkResult that creating a device, an allocator or a swapchain
+// returns, and the number of any other.
+static std::string vkResultName(VkResult result) {
+    switch (result) {
+        case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+        case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
+        case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+        case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
+        case VK_ERROR_FEATURE_NOT_PRESENT: return "VK_ERROR_FEATURE_NOT_PRESENT";
+        case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS";
+        case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
+        case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";
+        case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
+        case VK_ERROR_UNKNOWN: return "VK_ERROR_UNKNOWN";
+        default: return "VkResult " + std::to_string(static_cast<int>(result));
+    }
+}
+
+// A vk-bootstrap error as the log gives it: vk-bootstrap's name for what
+// failed and, where a Vulkan call failed under it, that call's result.
+static std::string describeVkbError(const std::error_code& error, VkResult result) {
+    std::string text = error.message();
+    if (result != VK_SUCCESS) text += " (" + vkResultName(result) + ")";
+    return text;
+}
+
 VkContext::~VkContext() {
     shutdown();
 }
@@ -92,8 +121,22 @@ bool VkContext::initialize(SDL_Window* window) {
     if (!createInstance(window)) return false;
     if (!createSurface(window)) return false;
     if (!selectPhysicalDevice()) return false;
-    if (!createLogicalDevice()) return false;
-    if (!createAllocator()) return false;
+
+    // From here a failure is the chosen device's. Each step logs its own
+    // error; this names the device, the step and, where the step knows it, the
+    // Vulkan error, and says how WOWEE_GPU could choose another device. Not
+    // retried on the next device by itself: what the failed step left behind
+    // would have to be taken down first.
+    failureDetail_.clear();
+    const auto failedOnGpu = [this](const char* step) {
+        LOG_ERROR("Vulkan start-up failed on ", chosenGpu_, " while ", step,
+                  failureDetail_.empty() ? "" : ": ", failureDetail_);
+        LOG_ERROR(chosenGpuAdvice_);
+        return false;
+    };
+
+    if (!createLogicalDevice()) return failedOnGpu("creating the logical device");
+    if (!createAllocator()) return failedOnGpu("creating the memory allocator");
 
     // Pipeline cache: try to load from disk, fall back to empty cache.
     // Not fatal - if it fails we just skip caching.
@@ -101,12 +144,12 @@ bool VkContext::initialize(SDL_Window* window) {
 
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    if (!createSwapchain(w, h)) return false;
+    if (!createSwapchain(w, h)) return failedOnGpu("creating the swapchain");
 
-    if (!createCommandPools()) return false;
-    if (!createSyncObjects()) return false;
+    if (!createCommandPools()) return failedOnGpu("creating the command pools");
+    if (!createSyncObjects()) return failedOnGpu("creating the frame synchronization objects");
     createGpuQueryPools();
-    if (!createImGuiResources()) return false;
+    if (!createImGuiResources()) return failedOnGpu("creating the render targets and UI resources");
 
     sInstance_ = this;
 
@@ -595,18 +638,56 @@ bool VkContext::selectPhysicalDevice() {
     // degradations into one hard refusal to start, which is what a Pixel 9a got.
     vkb::PhysicalDeviceSelector selector{vkbInstance_};
     selector.set_surface(surface)
-            .set_minimum_version(1, 1)
-            .prefer_gpu_device_type(vkb::PreferredDeviceType::discrete);
+            .set_minimum_version(1, 1);
 
-    auto physRet = selector.select();
-    if (!physRet) {
-        LOG_ERROR("Failed to select Vulkan physical device: ", physRet.error().message());
+    // Every usable device, in the loader's order but for those below the
+    // instance's Vulkan 1.3, which vk-bootstrap moves to the end.
+    auto candidatesRet = selector.select_devices();
+    if (!candidatesRet) {
+        LOG_ERROR("Failed to select Vulkan physical device: ", candidatesRet.error().message());
         reportUnsuitableDevices();
         return false;
     }
+    auto& candidates = candidatesRet.value();
 
-    vkbPhysicalDevice_ = physRet.value();
+    // Best first, by gpuRank; devices that rank the same keep the loader's
+    // order. Not by vk-bootstrap's prefer_gpu_device_type: it ranks nothing
+    // unless allow_any_gpu_device_type(false) is set too, and even then sorts
+    // devices into two tiers only, any shortfall alike, so a discrete GPU
+    // below 1.3 tied with an integrated one at 1.3, lavapipe tied with a GPU,
+    // and the loader's order decided.
+    const auto rank = [](const vkb::PhysicalDevice& d) {
+        const VkPhysicalDeviceType type = d.properties.deviceType;
+        const GpuKind kind = type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? GpuKind::Discrete
+                           : type == VK_PHYSICAL_DEVICE_TYPE_CPU          ? GpuKind::Cpu
+                                                                          : GpuKind::OtherGpu;
+        return gpuRank(kind, d.properties.apiVersion >= VK_API_VERSION_1_3);
+    };
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [&rank](const vkb::PhysicalDevice& a, const vkb::PhysicalDevice& b) {
+                         return rank(a) > rank(b);
+                     });
+
+    std::vector<GpuInfo> available;
+    available.reserve(candidates.size());
+    for (const auto& c : candidates) {
+        available.push_back({c.properties.deviceName, c.properties.vendorID, c.properties.deviceID});
+    }
+    LOG_INFO("Available Vulkan devices: ", describeGpus(available),
+             "; to choose one, set WOWEE_GPU to its vendor:device ID");
+
+    // WOWEE_GPU picks one of them by hand, by its ID. What it did is said as a
+    // warning, like the Selected line below, so a default-level log has it.
+    const char* want = std::getenv("WOWEE_GPU");
+    const GpuPick pick = pickGpu(available, want);
+    if (const std::string said = describeGpuOverride(available, pick, want); !said.empty()) {
+        LOG_WARNING(said);
+    }
+
+    vkbPhysicalDevice_ = candidates[pick.index];
     physicalDevice = vkbPhysicalDevice_.physical_device;
+    chosenGpu_ = describeGpu(available[pick.index]);
+    chosenGpuAdvice_ = gpuOverrideAdvice(available, pick, want);
 
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physicalDevice, &props);
@@ -717,9 +798,8 @@ bool VkContext::selectPhysicalDevice() {
         std::snprintf(driverStr, sizeof(driverStr), "%u.%u.%u",
                       VK_VERSION_MAJOR(dv), VK_VERSION_MINOR(dv), VK_VERSION_PATCH(dv));
     }
-    LOG_WARNING("Vulkan device: ", props.deviceName,
-                " vendor=0x", std::hex, props.vendorID,
-                " device=0x", props.deviceID, std::dec,
+    LOG_WARNING("Selected Vulkan device: ",
+                describeGpu({props.deviceName, props.vendorID, props.deviceID}),
                 " driver=", driverStr,
                 " api=", VK_VERSION_MAJOR(props.apiVersion), ".",
                 VK_VERSION_MINOR(props.apiVersion), ".",
@@ -1041,7 +1121,8 @@ bool VkContext::createLogicalDevice() {
 
     auto devRet = deviceBuilder.build();
     if (!devRet) {
-        LOG_ERROR("Failed to create Vulkan logical device: ", devRet.error().message());
+        failureDetail_ = describeVkbError(devRet.error(), devRet.vk_result());
+        LOG_ERROR("Failed to create Vulkan logical device: ", failureDetail_);
         return false;
     }
 
@@ -1128,7 +1209,8 @@ bool VkContext::createLogicalDevice() {
         // Standard path - let vkb resolve queues.
         auto gqRet = vkbDevice.get_queue(vkb::QueueType::graphics);
         if (!gqRet) {
-            LOG_ERROR("Failed to get graphics queue");
+            failureDetail_ = describeVkbError(gqRet.error(), gqRet.vk_result());
+            LOG_ERROR("Failed to get graphics queue: ", failureDetail_);
             return false;
         }
         graphicsQueue = gqRet.value();
@@ -1170,8 +1252,9 @@ bool VkContext::createAllocator() {
                  "; the allocator is told the lower one");
     }
 
-    if (vmaCreateAllocator(&allocInfo, &allocator) != VK_SUCCESS) {
-        LOG_ERROR("Failed to create VMA allocator");
+    if (const VkResult result = vmaCreateAllocator(&allocInfo, &allocator); result != VK_SUCCESS) {
+        failureDetail_ = vkResultName(result);
+        LOG_ERROR("Failed to create VMA allocator: ", failureDetail_);
         return false;
     }
 
@@ -1386,7 +1469,8 @@ bool VkContext::createSwapchain(int width, int height) {
     auto swapRet = builder.build();
 
     if (!swapRet) {
-        LOG_ERROR("Failed to create Vulkan swapchain: ", swapRet.error().message());
+        failureDetail_ = describeVkbError(swapRet.error(), swapRet.vk_result());
+        LOG_ERROR("Failed to create Vulkan swapchain: ", failureDetail_);
         return false;
     }
 
