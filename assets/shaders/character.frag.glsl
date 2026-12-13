@@ -220,7 +220,9 @@ vec2 parallaxOcclusionMap(vec2 uv, vec3 viewDirTS, float lodFactor) {
 // the light it scatters toward the camera, a how much of the point shows
 // through it. See VolumetricFog.
 vec4 fogVolumeAt(vec3 worldPos) {
-    vec4 clip = projection * view * vec4(worldPos, 1.0);
+    // The vector first: (projection * view) is a matrix product, sixty-four
+    // multiply-adds per pixel for the same result.
+    vec4 clip = projection * (view * vec4(worldPos, 1.0));
     float depth = max(clip.w, 1e-4);
     vec2 uv = clip.xy / depth * 0.5 + 0.5;
     float slice = log(max(depth, volumetricParams.y) / volumetricParams.y) * volumetricParams.z;

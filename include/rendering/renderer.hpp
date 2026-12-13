@@ -378,8 +378,8 @@ public:
     void registerPreview(CharacterPreview* preview);
     void unregisterPreview(CharacterPreview* preview);
 
-    /// Off stops the scene sampling the shadow map; the shadow pass itself
-    /// still runs whole, casters and all. See renderShadowPass.
+    /// Off stops the scene sampling the shadow map and skips the shadow pass:
+    /// no casters are drawn. See renderShadowPass.
     void setShadowsEnabled(bool enabled) { shadowsEnabled = enabled; }
     bool areShadowsEnabled() const { return shadowsEnabled; }
     void setShadowDistance(float dist) { shadowDistance_ = glm::clamp(dist, 40.0f, 500.0f); }
@@ -423,6 +423,9 @@ private:
     VkSampleCountFlagBits pendingMsaaSamples_ = VK_SAMPLE_COUNT_1_BIT;
     bool msaaChangePending_ = false;
     void renderShadowPass();
+    /// Shadows off: keeps this slot's map readable and the frame ordered,
+    /// with no casters and no pass. See renderShadowPass.
+    void idleShadowPass(uint32_t frame);
     glm::mat4 computeLightSpaceMatrix();
 
     std::vector<pipeline::CustomZoneInfo> customZones_;

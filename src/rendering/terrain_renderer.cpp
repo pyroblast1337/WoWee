@@ -1054,12 +1054,24 @@ bool TerrainRenderer::initializeShadow(VkRenderPass shadowRenderPass) {
     const std::vector<VkVertexInputAttributeDescription> vertAttrs =
         toVkAttributes(kTerrainShadowVertexAttributes);
 
-    shadowPipeline_ = buildShadowPipeline(
+    // Depth only: terrain never sets the alpha-test flags, so the fragment
+    // shader had nothing to do but stand in the way of the fast depth path.
+    // The shared one is kept as a fallback for a driver that refuses the
+    // vertex-only pipeline.
+    shadowPipeline_ = buildDepthOnlyShadowPipeline(
         device, vkCtx->getPipelineCache(),
         vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
-        fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT),
         vertBind, vertAttrs, shadowPipelineLayout_, shadowRenderPass,
         vkCtx->useDynamicRendering());
+    if (!shadowPipeline_) {
+        LOG_WARNING("TerrainRenderer: depth-only shadow pipeline refused; using the shared one");
+        shadowPipeline_ = buildShadowPipeline(
+            device, vkCtx->getPipelineCache(),
+            vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
+            fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT),
+            vertBind, vertAttrs, shadowPipelineLayout_, shadowRenderPass,
+            vkCtx->useDynamicRendering());
+    }
 
     vertShader.destroy();
     fragShader.destroy();

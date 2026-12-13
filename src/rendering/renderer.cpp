@@ -134,7 +134,10 @@ bool Renderer::createPerFrameResources() {
     imgCI.arrayLayers = 1;
     imgCI.samples = VK_SAMPLE_COUNT_1_BIT;
     imgCI.tiling = VK_IMAGE_TILING_OPTIMAL;
-    imgCI.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    // Transfer destination too: with shadows off, a slot never drawn is
+    // cleared outside any render pass. See idleShadowPass.
+    imgCI.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VmaAllocationCreateInfo imgAllocCI{};
     imgAllocCI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
     for (uint32_t i = 0; i < MAX_FRAMES; i++) {
@@ -4380,7 +4383,13 @@ void Renderer::renderReflectionPass() {
             terrainRenderer->render(currentCmd, reflDescSet, *camera);
         }
         if (wmoRenderer) {
-            wmoRenderer->render(currentCmd, reflDescSet, *camera);
+            // Not the main view, so no frustum cull: the camera handed in is
+            // the main one, but these draws go through the mirrored view, which
+            // sees what the camera does not - a building's reflection can be on
+            // the water while the building itself is off the top of the screen.
+            // No depth prepass either; the reflection is small enough that it
+            // would cost more than it saves.
+            wmoRenderer->render(currentCmd, reflDescSet, *camera, nullptr, /*mainView=*/false);
         }
     }
 
@@ -4394,15 +4403,6 @@ void Renderer::renderShadowPass() {
     if (passAblation_ && passAblation_->skip(AblationPass::Shadows)) return;
     if (shadowDepthImage[0] == VK_NULL_HANDLE) return;
     if (currentCmd == VK_NULL_HANDLE) return;
-    // Shadows off runs this pass exactly as on, casters included: the off
-    // switch is shadowParams.x, which stops the scene sampling the map.
-    //
-    // Off used to skip the casters and leave an empty, cleared map, and the
-    // GPU faulted within a second of it - with GPU-assisted validation silent,
-    // so inside a shader - and the control was taken away. Drawing the
-    // casters regardless puts the pass back on the one path known to hold,
-    // and costs what shadows on costs; a shorter shadow distance is what
-    // saves the time.
 
     // Shadows render every frame - throttling causes visible flicker on player/NPCs
 
@@ -4410,6 +4410,32 @@ void Renderer::renderShadowPass() {
     // Zero matrix means character position isn't set yet - skip shadow pass entirely.
     if (lightSpaceMatrix == glm::mat4(0.0f)) return;
     uint32_t frame = vkCtx->getCurrentFrame();
+
+    // Shadows off draws no casters and begins no pass. The scene stops
+    // sampling the map (shadowParams.x), and idleShadowPass does what the
+    // frame still needs from this one: a map its readers may legally bind, and
+    // the work before this point ordered against the work after it.
+    //
+    // Off once skipped only the casters - the pass still began, cleared and
+    // transitioned the map - and the GPU faulted within a second, with
+    // GPU-assisted validation silent; from then until now off drew the casters
+    // anyway, costing what on costs. Nothing the casters produce is read with
+    // shadows off: every shader that samples the map asks shadowParams.x
+    // first, and the caster passes change no CPU state the frame uses. What
+    // their absence did change is the command stream - a render pass that
+    // began, cleared and ended with nothing in it, and a few milliseconds less
+    // GPU work between what was recorded before it and what after. Neither is
+    // here now: no pass begins at all, and a full barrier stands where the
+    // casters stood.
+    //
+    // WOWEE_SHADOWS_OFF_DRAW_CASTERS=1 runs the pass as on again - the path
+    // known to hold - should shadows off ever lose a device here.
+    static const bool offDrawsCasters =
+        core::envFlagEnabled("WOWEE_SHADOWS_OFF_DRAW_CASTERS", false);
+    if (!shadowsEnabled && !offDrawsCasters) {
+        idleShadowPass(frame);
+        return;
+    }
 
     // Barrier 1: transition this frame's shadow map into writable depth layout.
     VkImageMemoryBarrier2 b1{};
@@ -4533,6 +4559,78 @@ void Renderer::renderShadowPass() {
     b2Dep.pImageMemoryBarriers = &b2;
     cmdPipelineBarrier2(currentCmd, b2Dep);
     shadowDepthLayout_[frame] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (vkCtx) vkCtx->gpuMark(currentCmd, "shadows");
+}
+
+void Renderer::idleShadowPass(uint32_t frame) {
+    // The map stays bound with shadows off - every surface shader and the fog
+    // keep it in their sets and only stop sampling it - so it has to be in the
+    // layout those sets declare. A slot that has held shadows already is, and
+    // what it holds goes unread. One never drawn (shadows off from the start)
+    // is cleared once to the far plane, outside any render pass, the way the
+    // character preview makes its own stand-in map.
+    if (shadowDepthLayout_[frame] != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        const VkImageSubresourceRange range{.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                                            .baseMipLevel = 0, .levelCount = 1,
+                                            .baseArrayLayer = 0, .layerCount = 1};
+        VkImageMemoryBarrier2 toClear{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        // Whatever it held is cleared over, so its old contents are discarded
+        // (UNDEFINED) whatever layout it was left in.
+        toClear.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        toClear.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        toClear.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        toClear.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        toClear.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toClear.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toClear.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toClear.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toClear.image = shadowDepthImage[frame];
+        toClear.subresourceRange = range;
+        VkDependencyInfo toClearDep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        toClearDep.imageMemoryBarrierCount = 1;
+        toClearDep.pImageMemoryBarriers = &toClear;
+        cmdPipelineBarrier2(currentCmd, toClearDep);
+
+        const VkClearDepthStencilValue farPlane{.depth = 1.0f, .stencil = 0};
+        vkCmdClearDepthStencilImage(currentCmd, shadowDepthImage[frame],
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &farPlane, 1, &range);
+
+        // To every stage that binds it, as barrier 2 in renderShadowPass does.
+        VkImageMemoryBarrier2 toRead{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        toRead.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        toRead.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        toRead.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead.image = shadowDepthImage[frame];
+        toRead.subresourceRange = range;
+        VkDependencyInfo toReadDep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        toReadDep.imageMemoryBarrierCount = 1;
+        toReadDep.pImageMemoryBarriers = &toRead;
+        cmdPipelineBarrier2(currentCmd, toReadDep);
+        shadowDepthLayout_[frame] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    // Everything recorded before this point finished, and its writes visible,
+    // before anything recorded after it starts. With shadows on, the caster
+    // passes stand here, and their milliseconds keep the culling and composite
+    // work ahead of them well clear of the fog, reflection and scene behind.
+    // That is ordering by accident, and a hazard nothing declared would stay
+    // hidden behind it; a full barrier makes it ordering by rule, for the
+    // price of one drain. Found in a synchronization-validation run, such a
+    // hazard would get its own barrier and this one could go.
+    VkMemoryBarrier2 all{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    all.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    all.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    all.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    all.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo allDep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    allDep.memoryBarrierCount = 1;
+    allDep.pMemoryBarriers = &all;
+    cmdPipelineBarrier2(currentCmd, allDep);
     if (vkCtx) vkCtx->gpuMark(currentCmd, "shadows");
 }
 
@@ -4802,11 +4900,11 @@ void Renderer::buildFrameGraph(game::GameHandler* gameHandler) {
     // Shadow pre-pass → outputs shadow_depth
     renderGraph_->addPass("shadow_pass", {}, {shadowDepth},
         [this](VkCommandBuffer) {
-            // Not gated on shadowsEnabled: renderShadowPass is what clears the
-            // map and leaves it in the layout its readers expect, and it
-            // already skips the casters on its own when shadows are off.
-            // Declining to call it here put the transition back where it was
-            // before, which is the whole of the fault this was meant to end.
+            // Not gated on shadowsEnabled: renderShadowPass is what leaves the
+            // map in the layout its readers expect, and with shadows off it
+            // already skips the casters and the pass on its own. Declining to
+            // call it here left a map never drawn untransitioned while it was
+            // bound, which is the fault this was first written to end.
             if (shadowDepthImage[0] != VK_NULL_HANDLE)
                 renderShadowPass();
         });

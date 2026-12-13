@@ -29,6 +29,10 @@ public:
     // Shader stages
     PipelineBuilder& setShaders(VkPipelineShaderStageCreateInfo vert,
         VkPipelineShaderStageCreateInfo frag);
+    /// A vertex stage and no fragment stage, for a depth-only pass. Depth is
+    /// still tested and written with no fragment shader; there is just nothing
+    /// to run per fragment, which is what lets the hardware do it at full rate.
+    PipelineBuilder& setVertexShaderOnly(VkPipelineShaderStageCreateInfo vert);
 
     // Vertex input
     PipelineBuilder& setVertexInput(
@@ -238,17 +242,24 @@ inline constexpr VkFormat kShadowDepthFormat = VK_FORMAT_D32_SFLOAT;
 /// Culling is off rather than front-face, because foliage and leaf cards are
 /// effectively two-sided and front-face culling drops them out of the shadow
 /// map depending on where the light is.
+///
+/// fragStage null builds it with no fragment stage at all - see
+/// buildDepthOnlyShadowPipeline.
 inline VkPipeline buildShadowPipeline(
         VkDevice device, VkPipelineCache cache,
         const VkPipelineShaderStageCreateInfo& vertStage,
-        const VkPipelineShaderStageCreateInfo& fragStage,
+        const VkPipelineShaderStageCreateInfo* fragStage,
         const VkVertexInputBindingDescription& binding,
         const std::vector<VkVertexInputAttributeDescription>& attributes,
         VkPipelineLayout layout, VkRenderPass renderPass,
         bool dynamicRendering) {
     PipelineBuilder builder;
-    builder.setShaders(vertStage, fragStage)
-        .setVertexInput({binding}, attributes)
+    if (fragStage) {
+        builder.setShaders(vertStage, *fragStage);
+    } else {
+        builder.setVertexShaderOnly(vertStage);
+    }
+    builder.setVertexInput({binding}, attributes)
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
         .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
@@ -266,6 +277,37 @@ inline VkPipeline buildShadowPipeline(
         builder.setRenderPass(renderPass);
     }
     return builder.build(device, cache);
+}
+
+inline VkPipeline buildShadowPipeline(
+        VkDevice device, VkPipelineCache cache,
+        const VkPipelineShaderStageCreateInfo& vertStage,
+        const VkPipelineShaderStageCreateInfo& fragStage,
+        const VkVertexInputBindingDescription& binding,
+        const std::vector<VkVertexInputAttributeDescription>& attributes,
+        VkPipelineLayout layout, VkRenderPass renderPass,
+        bool dynamicRendering) {
+    return buildShadowPipeline(device, cache, vertStage, &fragStage, binding, attributes,
+                               layout, renderPass, dynamicRendering);
+}
+
+/// The shadow pipeline for casters that are never alpha-tested: the same state,
+/// with no fragment shader.
+///
+/// shadow.frag only ever discards, and only when a draw sets flags.x. Terrain,
+/// buildings and solid doodads never do, but a shader that can discard is one
+/// the GPU has to run for every covered sample before it may write depth -
+/// which on most hardware also turns off the fast depth-only path a shadow
+/// map is the textbook case for. The map it draws is the same.
+inline VkPipeline buildDepthOnlyShadowPipeline(
+        VkDevice device, VkPipelineCache cache,
+        const VkPipelineShaderStageCreateInfo& vertStage,
+        const VkVertexInputBindingDescription& binding,
+        const std::vector<VkVertexInputAttributeDescription>& attributes,
+        VkPipelineLayout layout, VkRenderPass renderPass,
+        bool dynamicRendering) {
+    return buildShadowPipeline(device, cache, vertStage, nullptr, binding, attributes,
+                               layout, renderPass, dynamicRendering);
 }
 
 

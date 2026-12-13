@@ -187,6 +187,12 @@ struct M2ModelGPU {
     bool isLanternLike = false;     // Model name matches lantern/lamp/light (precomputed)
     bool isKoboldFlame = false;     // Model name matches kobold+(candle/torch/mine) (precomputed)
     bool isLavaModel = false;       // Model name contains lava/molten/magma (UV scroll fallback)
+    /// Whether gatherLocalLights can find a light on an instance of this: the
+    /// kinds it looks at, and nothing else is ever a candidate. The flags are
+    /// the classifier's, set once when the model loads.
+    bool emitsLocalLight() const {
+        return isLanternLike || isTorch || isBrazierOrFire || isForge || isLavaModel;
+    }
     bool isSkyBird = false;         // Flying bird/bat doodad - hide until animation range
     bool isLightBeam = false;       // Lighthouse/light-ray beam - distant bones must keep updating
     bool isVolumetricBeam = false;  // Light drawn as geometry; softened at its silhouette
@@ -312,6 +318,7 @@ struct M2Instance {
     bool cachedDisableAnimation = false;
     bool cachedIsSmoke = false;
     bool cachedHasParticleEmitters = false;
+    bool cachedEmitsLocalLight = false;   // cachedModel->emitsLocalLight()
     bool cachedIsGroundDetail = false;
     bool cachedIsInvisibleTrap = false;
     bool cachedIsInstancePortal = false;
@@ -776,6 +783,10 @@ private:
 
     // Shadow rendering (Phase 7)
     VkPipeline shadowPipeline_ = VK_NULL_HANDLE;
+    /// The same with no fragment stage, for the solid pass: it never sets the
+    /// alpha-test flags, so shadow.frag had nothing to do there. Null when the
+    /// driver refused it, and the solid pass then uses shadowPipeline_.
+    VkPipeline shadowPipelineDepthOnly_ = VK_NULL_HANDLE;
     VkPipelineLayout shadowPipelineLayout_ = VK_NULL_HANDLE;
     /// The set the shadow pass binds. Five separate members before,
     /// built and torn down here and in three other renderers.
@@ -783,6 +794,35 @@ private:
     // Per-frame pools for foliage shadow texture descriptor sets (one per frame-in-flight)
     static constexpr uint32_t kShadowTexPoolFrames = 2;
     VkDescriptorPool shadowTexPool_[kShadowTexPoolFrames] = {};
+
+    /// Instanced casters. shadow_instanced.vert reads each instance's model
+    /// matrix out of shadowInstanceBuffer_, so all the casters of one model are
+    /// one draw a batch rather than one a batch per instance - in a forest,
+    /// thousands of draws and push-constant writes fewer on the main thread
+    /// every frame. Set 0 is the same as shadowPipelineLayout_'s, set 1 is
+    /// instanceSetLayout_ (one storage buffer, read by the vertex stage).
+    ///
+    /// Null when any part of it could not be built, and renderShadow then
+    /// draws one instance at a time as it always did. WOWEE_M2_SHADOW_NO_INSTANCING=1
+    /// does the same, to rule it out.
+    VkPipelineLayout shadowInstancedLayout_ = VK_NULL_HANDLE;
+    VkPipeline shadowInstancedPipeline_ = VK_NULL_HANDLE;           // foliage: alpha-tested
+    VkPipeline shadowInstancedDepthOnlyPipeline_ = VK_NULL_HANDLE;  // solid: no fragment stage
+    VkDescriptorPool shadowInstanceDescPool_ = VK_NULL_HANDLE;
+    ::VkBuffer shadowInstanceBuffer_[kShadowTexPoolFrames] = {};
+    VmaAllocation shadowInstanceAlloc_[kShadowTexPoolFrames] = {};
+    void* shadowInstanceMapped_[kShadowTexPoolFrames] = {};
+    uint32_t shadowInstanceCapacity_[kShadowTexPoolFrames] = {};
+    VkDescriptorSet shadowInstanceSet_[kShadowTexPoolFrames] = {};
+    bool initializeShadowInstancing(VkRenderPass shadowRenderPass,
+                                    const VkVertexInputBindingDescription& vertBind,
+                                    const std::vector<VkVertexInputAttributeDescription>& vertAttrs);
+    /// Grows frame slot frameIdx's instance buffer to hold count matrices.
+    /// Only ever called while recording that slot's shadow pass, after
+    /// beginFrame has waited for the slot's previous submit, so nothing on the
+    /// GPU can still be reading the buffer it replaces.
+    bool ensureShadowInstanceCapacity(uint32_t frameIdx, uint32_t count);
+    void destroyShadowInstancing();
 
     // Particle pipelines
     VkPipeline particlePipeline_ = VK_NULL_HANDLE;       // M2 emitter particles
@@ -928,6 +968,56 @@ private:
     // cullReadableIds_ is the previous one, matching the mapped data now.
     std::vector<uint32_t> cullSubmittedIds_[2];
     std::vector<uint32_t> cullReadableIds_[2];
+
+    // The cull shader's input, kept between frames: one record per instance,
+    // in instance order, and each instance's id beside it.
+    //
+    // dispatchCullCompute used to build every record from scratch every frame,
+    // walking each instance in a city's worth of them for fields that change
+    // only when one moves, is made or goes, or when the distances move. Now a
+    // record is remade only then, and the frame copies the kept arrays whole -
+    // into this slot's input buffer and its id log - so a slot never holds
+    // anything older than the arrays themselves.
+    //
+    // What can go stale is an array against the instances, and three things
+    // keep it from staying so. Everything is remade when instances are added,
+    // removed or cleared (instanceLayoutVersion_), when a distance a record
+    // folds in changes, and every frame while a Hi-Z system is set, whose
+    // occlusion bit changes every frame. One record is remade when its
+    // instance's cull factors are recomputed or its game-object flag set
+    // (markCullRecordStale) - the only writers of what a record reads. And a
+    // slice of the records is remade and compared every frame, so a writer
+    // added later without the mark is found in well under a second; the first
+    // mismatch is logged and the arrays are remade every frame from then on.
+    // WOWEE_M2_CULL_RECORD_CHECK=1 compares all of them every frame;
+    // WOWEE_M2_CULL_FULL_UPLOAD=1 remakes all of them every frame.
+    std::vector<CullInstanceGPU> cullRecords_;
+    std::vector<uint32_t> cullRecordIds_;
+    std::vector<uint32_t> cullRecordsStale_;   // indices into instances
+    uint64_t instanceLayoutVersion_ = 0;
+    uint64_t cullRecordsLayoutVersion_ = ~0ull;
+    float cullRecordsMaxDistSq_ = -1.0f;
+    float cullRecordsViewCap_ = -1.0f;
+    float cullRecordsGroundDetail_ = -1.0f;
+    bool cullRecordsHiz_ = false;   // the records were made with the occlusion bit
+    bool cullRecordsTrusted_ = true;
+    uint32_t cullRecordsAuditCursor_ = 0;
+    /// The record the cull shader reads for one instance. hiz says whether the
+    /// occlusion bit is wanted: only the Hi-Z shader reads it, and only while
+    /// a Hi-Z system is set is it worth the per-frame churn.
+    CullInstanceGPU makeCullRecord(const M2Instance& inst, float maxRenderDistanceSq,
+                                   float viewCap, bool hiz) const;
+    void markCullRecordStale(size_t instanceIndex) {
+        // Bounded: with no dispatch to drain it (no cull pipeline, say) a
+        // moving ship would grow it every frame. Past the point where remaking
+        // them all is cheaper anyway, remake them all.
+        if (cullRecordsStale_.size() >= 4096) {
+            cullRecordsLayoutVersion_ = ~0ull;
+            cullRecordsStale_.clear();
+            return;
+        }
+        cullRecordsStale_.push_back(static_cast<uint32_t>(instanceIndex));
+    }
 
     // Dynamic ribbon vertex buffer (CPU-written triangle strip)
     static constexpr size_t MAX_RIBBON_VERTS = 2048;  // 9 floats each
@@ -1143,6 +1233,10 @@ private:
     std::vector<size_t> animatedInstanceIndices_;   // hasAnimation && !disableAnimation
     std::vector<size_t> particleOnlyInstanceIndices_; // !hasAnimation && hasParticleEmitters
     std::vector<size_t> particleInstanceIndices_;    // ALL instances with particle emitters
+    /// Instances whose model can light its surroundings, which is all that
+    /// gatherLocalLights reads - a few dozen in a town, out of every doodad
+    /// loaded. It used to walk all of them each frame to find these.
+    std::vector<size_t> lightInstanceIndices_;
 
     // Smoke particle system
     std::vector<SmokeParticle> smokeParticles;

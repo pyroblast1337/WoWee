@@ -119,13 +119,19 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
         // position animates with the flame, which would re-roll the phase every frame.
         glm::vec3 phaseSeed{0.0f};
     };
-    std::vector<Candidate> candidates;
+    // Kept between calls so a frame does not allocate for it. Called from the
+    // main thread only (Renderer::updatePerFrameUBO), like the rest of this.
+    thread_local std::vector<Candidate> candidates;
+    candidates.clear();
 
-    for (const auto& instance : instances) {
+    // Only the instances that can be a light: walking every doodad loaded to
+    // find these cost a cache miss per instance per frame, in the tens of
+    // thousands in a city, on the main thread.
+    for (const size_t idx : lightInstanceIndices_) {
+        if (idx >= instances.size()) continue;
+        const auto& instance = instances[idx];
         const M2ModelGPU* model = instance.cachedModel;
-        if (!model || (!model->isLanternLike && !model->isTorch &&
-                       !model->isBrazierOrFire && !model->isForge &&
-                       !model->isLavaModel)) continue;
+        if (!model || !model->emitsLocalLight()) continue;
 
         if (model->isLavaModel) {
             const glm::vec3 worldPos = instance.cachedCullCenter;
@@ -1118,6 +1124,8 @@ void M2Renderer::shutdown() {
         destroyInstanceBones(inst);
     }
     instances.clear();
+    ++instanceLayoutVersion_;
+    lightInstanceIndices_.clear();
     spatialGrid.clear();
     instanceIndexById.clear();
     instanceDedupMap_.clear();
@@ -1219,7 +1227,9 @@ void M2Renderer::shutdown() {
     destroy(device, particleTexLayout_);
 
     // Destroy shadow resources
+    destroyShadowInstancing();
     destroyPipeline(shadowPipeline_);
+    destroyPipeline(shadowPipelineDepthOnly_);
     destroy(device, shadowPipelineLayout_);
     for (auto& pool : shadowTexPool_) { if (pool) { vkDestroyDescriptorPool(device, pool, nullptr); pool = VK_NULL_HANDLE; } }
     destroyShadowParamsSet(device, alloc, shadowParams_);

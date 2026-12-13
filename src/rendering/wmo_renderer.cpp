@@ -172,6 +172,46 @@ bool WMORenderer::buildMainPassPipelines(VkDevice device,
         core::Logger::getInstance().warning("WMORenderer: wireframe pipeline not available");
     }
 
+    // --- Depth prepass, and the opaque pipeline the colour pass uses after it ---
+    // See depthPrepass in the header. The first is the opaque pipeline with no
+    // fragment shader and no colour written; the second is the opaque pipeline
+    // with depth tested and not written. Neither is required: without both
+    // the prepass does not run and every batch draws as it did before.
+    VkPipelineColorBlendAttachmentState noColour = PipelineBuilder::blendDisabled();
+    noColour.colorWriteMask = 0;
+    depthPrepassPipeline_ = PipelineBuilder()
+        .setVertexShaderOnly(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT))
+        .setVertexInput({ vertexBinding }, vertexAttribs)
+        .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+        .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
+        .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
+        .setColorBlendAttachment(noColour)
+        .setMultisample(vkCtx_->getMsaaSamples())
+        .setLayout(pipelineLayout_)
+        .setRenderPass(mainPass)
+        .setDynamicStates(viewportAndScissorDynamic())
+        .build(device, vkCtx_->getPipelineCache());
+
+    opaqueAfterPrepassPipeline_ = PipelineBuilder()
+        .setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
+                    fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
+        .setVertexInput({ vertexBinding }, vertexAttribs)
+        .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+        .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
+        .setDepthTest(true, false, VK_COMPARE_OP_LESS_OR_EQUAL)
+        .setColorBlendAttachment(PipelineBuilder::blendDisabled())
+        .setMultisample(vkCtx_->getMsaaSamples())
+        .setLayout(pipelineLayout_)
+        .setRenderPass(mainPass)
+        .setDynamicStates(viewportAndScissorDynamic())
+        .setFlags(VK_PIPELINE_CREATE_DERIVATIVE_BIT)
+        .setBasePipeline(opaquePipeline_)
+        .build(device, vkCtx_->getPipelineCache());
+
+    if (!depthPrepassPipeline_ || !opaqueAfterPrepassPipeline_) {
+        core::Logger::getInstance().warning("WMORenderer: depth prepass not available");
+    }
+
     return opaquePipeline_ != VK_NULL_HANDLE;
 }
 
@@ -201,6 +241,17 @@ bool WMORenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayou
     if (const char* v = std::getenv("WOWEE_WMO_CULL"); v && *v && *v != '0') {
         cullingEnabled_ = true;
         core::Logger::getInstance().info("WMO culling enabled by WOWEE_WMO_CULL");
+    }
+    // On unless asked otherwise - see frustumCulling in the header for why
+    // this one is not under the switch above.
+    if (const char* v = std::getenv("WOWEE_WMO_NO_FRUSTUM_CULL"); v && *v && *v != '0') {
+        frustumCulling = false;
+        core::Logger::getInstance().info("WMO frustum culling disabled by WOWEE_WMO_NO_FRUSTUM_CULL");
+    }
+    // Likewise on unless asked otherwise. See depthPrepass in the header.
+    if (const char* v = std::getenv("WOWEE_WMO_NO_DEPTH_PREPASS"); v && *v && *v != '0') {
+        depthPrepass = false;
+        core::Logger::getInstance().info("WMO depth prepass disabled by WOWEE_WMO_NO_DEPTH_PREPASS");
     }
 
     VkDevice device = vkCtx_->getDevice();
@@ -371,6 +422,8 @@ void WMORenderer::shutdown() {
     destroy(device, transparentPipeline_);
     destroy(device, glassPipeline_);
     destroy(device, wireframePipeline_);
+    destroy(device, depthPrepassPipeline_);
+    destroy(device, opaqueAfterPrepassPipeline_);
     destroy(device, pipelineLayout_);
     destroy(device, materialDescPool_);
     destroy(device, materialSetLayout_);
@@ -951,6 +1004,73 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
             groupRes.mergedBatches.push_back(std::move(mb));
         }
         groupRes.allUntextured = !anyTextured && !groupRes.mergedBatches.empty();
+        // wmo.vert sways cloth by at most 0.05 * drop per axis weight, and the
+        // weights (0.95, 0.8, 0.12) give a vector no longer than 1.25 of that,
+        // so no vertex moves further than 0.0625 * drop. Rounded up.
+        for (const auto& mb : groupRes.mergedBatches) {
+            groupRes.clothSwayReach = std::max(groupRes.clothSwayReach, mb.clothDrop * 0.07f);
+        }
+        // The shadow pass's ranges: the same triangles, joined where they
+        // touch. See shadowDraws.
+        for (const auto& mb : groupRes.mergedBatches) {
+            for (const auto& dr : mb.draws) {
+                if (dr.indexCount != 0) groupRes.shadowDraws.push_back(dr);
+            }
+        }
+        std::sort(groupRes.shadowDraws.begin(), groupRes.shadowDraws.end(),
+                  [](const auto& a, const auto& b) { return a.firstIndex < b.firstIndex; });
+        {
+            size_t out = 0;
+            for (size_t i = 0; i < groupRes.shadowDraws.size(); ++i) {
+                const auto dr = groupRes.shadowDraws[i];
+                if (out > 0) {
+                    auto& last = groupRes.shadowDraws[out - 1];
+                    const uint32_t lastEnd = last.firstIndex + last.indexCount;
+                    if (dr.firstIndex <= lastEnd) {
+                        last.indexCount = std::max(lastEnd, dr.firstIndex + dr.indexCount) - last.firstIndex;
+                        continue;
+                    }
+                }
+                groupRes.shadowDraws[out++] = dr;
+            }
+            groupRes.shadowDraws.resize(out);
+        }
+        // The depth prepass's share: the batches the colour pass will draw
+        // opaque and without a discard. A batch with no material set is not
+        // drawn at all, so its depth must not be laid down either - it would
+        // stand in front of whatever is behind it with nothing painted on it.
+        // See depthPrepass, prepassDraws.
+        for (uint32_t bi = 0; bi < groupRes.mergedBatches.size(); ++bi) {
+            auto& mb = groupRes.mergedBatches[bi];
+            mb.depthPrepassed = mb.materialSet != VK_NULL_HANDLE && !mb.alphaTest &&
+                                !mb.isTransparent && !mb.isWindow;
+            if (!mb.depthPrepassed) continue;
+            if (mb.clothDrop > 0.0f) {
+                groupRes.prepassClothBatches.push_back(bi);
+                continue;
+            }
+            for (const auto& dr : mb.draws) {
+                if (dr.indexCount != 0) groupRes.prepassDraws.push_back(dr);
+            }
+        }
+        std::sort(groupRes.prepassDraws.begin(), groupRes.prepassDraws.end(),
+                  [](const auto& a, const auto& b) { return a.firstIndex < b.firstIndex; });
+        {
+            size_t out = 0;
+            for (size_t i = 0; i < groupRes.prepassDraws.size(); ++i) {
+                const auto dr = groupRes.prepassDraws[i];
+                if (out > 0) {
+                    auto& last = groupRes.prepassDraws[out - 1];
+                    const uint32_t lastEnd = last.firstIndex + last.indexCount;
+                    if (dr.firstIndex <= lastEnd) {
+                        last.indexCount = std::max(lastEnd, dr.firstIndex + dr.indexCount) - last.firstIndex;
+                        continue;
+                    }
+                }
+                groupRes.prepassDraws[out++] = dr;
+            }
+            groupRes.prepassDraws.resize(out);
+        }
     }
 
     vkCtx_->endUploadBatch();
@@ -1628,13 +1748,15 @@ void WMORenderer::prepareRender() {
 }
 
 void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
-                         const glm::vec3* viewerPos) {
+                         const glm::vec3* viewerPos, bool mainView) {
     if (!opaquePipeline_ || instances.empty()) {
         lastDrawCalls = 0;
+        lastPrepassDrawCalls = 0;
         return;
     }
 
     lastDrawCalls = 0;
+    lastPrepassDrawCalls = 0;
 
     // Extract frustum planes for proper culling
     glm::mat4 viewProj = camera.getProjectionMatrix() * camera.getViewMatrix();
@@ -1643,6 +1765,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
 
     lastPortalCulledGroups = 0;
     lastDistanceCulledGroups = 0;
+    lastFrustumCulledGroups = 0;
 
     // ── Phase 1: Visibility culling ──────────────────────────
     // Was loadedModels.count(modelId) per instance - but cullInstance below
@@ -1665,6 +1788,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
     const glm::vec3 portalViewerPos = viewerPos ? *viewerPos : camPos;
     bool doPortalCull = portalCulling && cullingEnabled_;
     bool doDistanceCull = distanceCulling && cullingEnabled_;
+    const bool doFrustumCull = mainView && frustumCulling;
 
     auto cullInstance = [&](size_t instIdx, InstanceDrawList& result) {
         // Retire the slot before anything can return. drawLists_ is reused
@@ -1676,6 +1800,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
         result.visibleGroups.clear();
         result.portalCulled = 0;
         result.distanceCulled = 0;
+        result.frustumCulled = 0;
         result.instanceIndex = instIdx;
 
         if (instIdx >= instances.size()) return;
@@ -1779,6 +1904,20 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                 }
             }
 
+            // Last, so it only ever tests what the other culls kept. The boxes
+            // are padded once more, and by the reach of the cloth sway wmo.vert
+            // adds - the only thing that moves a vertex outside the box it was
+            // fitted to.
+            if (doFrustumCull && gi < instance.worldGroupBounds.size()) {
+                const auto& [gMin, gMax] = instance.worldGroupBounds[gi];
+                const glm::vec3 margin(kFrustumCullMargin +
+                                       model.groups[gi].clothSwayReach * std::max(instance.scale, 1.0f));
+                if (!frustum.intersectsAABB(gMin - margin, gMax + margin)) {
+                    result.frustumCulled++;
+                    continue;
+                }
+            }
+
             result.visibleGroups.push_back(static_cast<uint32_t>(gi));
         }
     };
@@ -1792,15 +1931,119 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
     }
 
     // ── Phase 2: Vulkan draw ────────────────────────────────
+    // LOD shell groups render only beyond this distance squared (190 units)
+    static constexpr float LOD_SHELL_DIST_SQ = 196.0f * 196.0f;
+
+    // Whether a visible group is drawn at all. Both passes ask, so the depth
+    // prepass lays down exactly what the colour pass will paint.
+    const auto groupDrawn = [&](const WMOInstance& instance, const GroupResources& group) {
+        // Only skip antiportal geometry
+        if (group.groupFlags & 0x4000000) return false;
+
+        // Skip distance-only LOD shell groups when camera is close to the group
+        if (group.isLOD) {
+            glm::vec3 groupCenter = instance.modelMatrix * glm::vec4(
+                (group.boundingBoxMin + group.boundingBoxMax) * 0.5f, 1.0f);
+            float groupDistSq = glm::dot(camPos - groupCenter, camPos - groupCenter);
+            if (groupDistSq < LOD_SHELL_DIST_SQ) return false;
+        }
+
+        // Skip groups with invalid GPU resources
+        return group.vertexBuffer != VK_NULL_HANDLE && group.indexBuffer != VK_NULL_HANDLE;
+    };
+
+    // Bind per-frame descriptor set (set 0). Every pipeline here shares the
+    // layout, so it stays bound across both passes.
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                             0, 1, &perFrameSet, 0, nullptr);
+
+    // Depth prepass: the solid batches' depth, nearest group first. See
+    // depthPrepass in the header. Not in wireframe, where the lines behind a
+    // wall are the point.
+    const bool prepass = mainView && depthPrepass && !wireframeMode &&
+                         depthPrepassPipeline_ && opaqueAfterPrepassPipeline_;
+    if (prepass) {
+        prepassOrder_.clear();
+        for (uint32_t d = 0; d < drawLists_.size(); ++d) {
+            const auto& dl = drawLists_[d];
+            if (dl.instanceIndex >= instances.size() || dl.model == nullptr) continue;
+            const auto& instance = instances[dl.instanceIndex];
+            for (uint32_t gi : dl.visibleGroups) {
+                const auto& group = dl.model->groups[gi];
+                if (group.prepassDraws.empty() && group.prepassClothBatches.empty()) continue;
+                if (!groupDrawn(instance, group)) continue;
+                const auto& [bMin, bMax] = gi < instance.worldGroupBounds.size()
+                    ? instance.worldGroupBounds[gi]
+                    : std::pair<glm::vec3, glm::vec3>(instance.worldBoundsMin, instance.worldBoundsMax);
+                const glm::vec3 nearest = glm::clamp(camPos, bMin, bMax);
+                prepassOrder_.push_back({glm::dot(nearest - camPos, nearest - camPos), d, gi});
+            }
+        }
+        std::sort(prepassOrder_.begin(), prepassOrder_.end(),
+                  [](const PrepassEntry& a, const PrepassEntry& b) { return a.distSq < b.distSq; });
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depthPrepassPipeline_);
+        uint32_t pushedDrawList = UINT32_MAX;
+        const GroupResources* boundGroup = nullptr;
+        glm::vec4 prepassCloth(0.0f);
+        for (const auto& e : prepassOrder_) {
+            const auto& dl = drawLists_[e.drawList];
+            const auto& group = dl.model->groups[e.group];
+            if (e.drawList != pushedDrawList) {
+                // The same push the colour pass makes for this instance.
+                WMOPushConstants push{};
+                push.model = instances[dl.instanceIndex].modelMatrix;
+                push.cloth = glm::vec4(0.0f);
+                vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+                                   0, sizeof(WMOPushConstants), &push);
+                prepassCloth = glm::vec4(0.0f);
+                pushedDrawList = e.drawList;
+            }
+            if (&group != boundGroup) {
+                VkDeviceSize offset = 0;
+                vkCmdBindVertexBuffers(cmd, 0, 1, &group.vertexBuffer, &offset);
+                vkCmdBindIndexBuffer(cmd, group.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
+                boundGroup = &group;
+            }
+            if (!group.prepassDraws.empty()) {
+                if (prepassCloth != glm::vec4(0.0f)) {
+                    prepassCloth = glm::vec4(0.0f);
+                    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+                                       offsetof(WMOPushConstants, cloth),
+                                       sizeof(glm::vec4), &prepassCloth);
+                }
+                for (const auto& dr : group.prepassDraws) {
+                    vkCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
+                    lastPrepassDrawCalls++;
+                }
+            }
+            // Cloth sways by its own push constants, and has to be where the
+            // colour pass will draw it: the same four values it will push.
+            for (uint32_t bi : group.prepassClothBatches) {
+                const auto& mb = group.mergedBatches[bi];
+                const glm::vec4 wantCloth(mb.clothTop, mb.clothDrop,
+                                          mb.clothCentreX, mb.clothCentreY);
+                if (wantCloth != prepassCloth) {
+                    prepassCloth = wantCloth;
+                    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+                                       offsetof(WMOPushConstants, cloth),
+                                       sizeof(glm::vec4), &prepassCloth);
+                }
+                for (const auto& dr : mb.draws) {
+                    if (dr.indexCount == 0) continue;
+                    vkCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
+                    lastPrepassDrawCalls++;
+                }
+            }
+        }
+    }
+
     // Select pipeline based on wireframe mode
     VkPipeline activePipeline = (wireframeMode && wireframePipeline_) ? wireframePipeline_ : opaquePipeline_;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipeline);
 
-    // Bind per-frame descriptor set (set 0)
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                             0, 1, &perFrameSet, 0, nullptr);
-
-    // Track which pipeline is currently bound: 0=opaque, 1=transparent, 2=glass
+    // Track which pipeline is currently bound: 0=opaque, 1=transparent, 2=glass,
+    // 3=opaque over the prepass (depth tested, not written)
     int currentPipelineKind = 0;
 
     for (const auto& dl : drawLists_) {
@@ -1819,26 +2062,10 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                             0, sizeof(WMOPushConstants), &push);
         glm::vec4 pushedCloth(0.0f);
 
-        // LOD shell groups render only beyond this distance squared (190 units)
-        static constexpr float LOD_SHELL_DIST_SQ = 196.0f * 196.0f;
-
         // Render visible groups
         for (uint32_t gi : dl.visibleGroups) {
             const auto& group = model.groups[gi];
-
-            // Only skip antiportal geometry
-            if (group.groupFlags & 0x4000000) continue;
-
-            // Skip distance-only LOD shell groups when camera is close to the group
-            if (group.isLOD) {
-                glm::vec3 groupCenter = instance.modelMatrix * glm::vec4(
-                    (group.boundingBoxMin + group.boundingBoxMax) * 0.5f, 1.0f);
-                float groupDistSq = glm::dot(camPos - groupCenter, camPos - groupCenter);
-                if (groupDistSq < LOD_SHELL_DIST_SQ) continue;
-            }
-
-            // Skip groups with invalid GPU resources
-            if (group.vertexBuffer == VK_NULL_HANDLE || group.indexBuffer == VK_NULL_HANDLE) continue;
+            if (!groupDrawn(instance, group)) continue;
 
             // Bind vertex + index buffers
             VkDeviceSize offset = 0;
@@ -1855,6 +2082,8 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                     neededPipeline = 2; // glass (alpha blend + depth write)
                 } else if (mb.isTransparent && transparentPipeline_) {
                     neededPipeline = 1; // transparent (alpha blend, no depth write)
+                } else if (prepass && mb.depthPrepassed) {
+                    neededPipeline = 3; // opaque, its depth already laid down
                 }
 
                 // Switch pipeline if needed (descriptor sets and push constants
@@ -1863,6 +2092,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                     VkPipeline targetPipeline = activePipeline;
                     if (neededPipeline == 1) targetPipeline = transparentPipeline_;
                     else if (neededPipeline == 2) targetPipeline = glassPipeline_;
+                    else if (neededPipeline == 3) targetPipeline = opaqueAfterPrepassPipeline_;
                     if (targetPipeline == VK_NULL_HANDLE) continue;
 
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
@@ -1896,6 +2126,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
 
         lastPortalCulledGroups += dl.portalCulled;
         lastDistanceCulledGroups += dl.distanceCulled;
+        lastFrustumCulledGroups += dl.frustumCulled;
     }
 }
 
@@ -1940,12 +2171,25 @@ bool WMORenderer::initializeShadow(VkRenderPass shadowRenderPass) {
     const std::vector<VkVertexInputAttributeDescription> vertAttrs =
         toVkAttributes(kWmoShadowVertexAttributes);
 
-    shadowPipeline_ = buildShadowPipeline(
+    // Depth only: a building's shadow draws never set the alpha-test flags, so
+    // the fragment shader had nothing to do but stand in the way of the fast
+    // depth path. The shared one is kept as a fallback for a driver that
+    // refuses the vertex-only pipeline.
+    shadowPipeline_ = buildDepthOnlyShadowPipeline(
         device, vkCtx_->getPipelineCache(),
         vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
-        fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT),
         vertBind, vertAttrs, shadowPipelineLayout_, shadowRenderPass,
         vkCtx_->useDynamicRendering());
+    if (!shadowPipeline_) {
+        core::Logger::getInstance().warning(
+            "WMORenderer: depth-only shadow pipeline refused; using the shared one");
+        shadowPipeline_ = buildShadowPipeline(
+            device, vkCtx_->getPipelineCache(),
+            vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
+            fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT),
+            vertBind, vertAttrs, shadowPipelineLayout_, shadowRenderPass,
+            vkCtx_->useDynamicRendering());
+    }
 
     vertShader.destroy();
     fragShader.destroy();
@@ -2010,10 +2254,8 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
             vkCmdBindVertexBuffers(cmd, 0, 1, &group.vertexBuffer, &offset);
             vkCmdBindIndexBuffer(cmd, group.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
 
-            for (const auto& mb : group.mergedBatches) {
-                for (const auto& dr : mb.draws) {
-                    vkCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
-                }
+            for (const auto& dr : group.shadowDraws) {
+                vkCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
             }
         }
     }
@@ -4248,6 +4490,8 @@ void WMORenderer::recreatePipelines() {
     destroy(device, transparentPipeline_);
     destroy(device, glassPipeline_);
     destroy(device, wireframePipeline_);
+    destroy(device, depthPrepassPipeline_);
+    destroy(device, opaqueAfterPrepassPipeline_);
 
     // --- Load shaders ---
     VkShaderModule vertShader, fragShader;

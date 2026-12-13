@@ -38,6 +38,14 @@ layout(location = 3) out vec4 VertColor;
 layout(location = 4) out vec3 Tangent;
 layout(location = 5) out vec3 Bitangent;
 
+// The same position to the bit in every pipeline built from this shader. The
+// depth prepass draws with it and no fragment shader, the colour pass then
+// tests against what it wrote, and the two must agree exactly: a pixel one
+// ulp further in the colour pass fails its own wall. Without this the driver
+// may compile the product differently once the other outputs go unused.
+// See WMORenderer::depthPrepass.
+invariant gl_Position;
+
 void main() {
     vec3 pos = aPos;
 

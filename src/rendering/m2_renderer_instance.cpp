@@ -55,6 +55,7 @@ void M2Renderer::setInstancePosition(uint32_t instanceId, const glm::vec3& posit
         transformAABB(inst.modelMatrix, localMin, localMax, inst.worldBoundsMin, inst.worldBoundsMax);
         inst.recomputeCachedCullFactors();
     }
+    markCullRecordStale(idxIt->second);
 
     // Incrementally update spatial grid
     refileBounds(spatialGrid, oldBoundsMin, oldBoundsMax,
@@ -243,6 +244,7 @@ void M2Renderer::setInstanceTransform(uint32_t instanceId, const glm::mat4& tran
         transformAABB(inst.modelMatrix, localMin, localMax, inst.worldBoundsMin, inst.worldBoundsMax);
         inst.recomputeCachedCullFactors();
     }
+    markCullRecordStale(idxIt->second);
 
     // Incrementally update spatial grid (remove old cells, add new cells)
     refileBounds(spatialGrid, oldBoundsMin, oldBoundsMax,
@@ -274,6 +276,7 @@ void M2Renderer::removeInstance(uint32_t instanceId) {
 
     // Swap-remove: move last element to the hole and pop_back to avoid O(n) shift
     instanceIndexById.erase(instanceId);
+    ++instanceLayoutVersion_;
     if (idx < instances.size() - 1) {
         uint32_t movedId = instances.back().id;
         instances[idx] = std::move(instances.back());
@@ -290,11 +293,13 @@ void M2Renderer::removeInstance(uint32_t instanceId) {
     animatedInstanceIndices_.clear();
     particleOnlyInstanceIndices_.clear();
     particleInstanceIndices_.clear();
+    lightInstanceIndices_.clear();
     for (size_t i = 0; i < instances.size(); i++) {
         auto& ri = instances[i];
         if (ri.cachedIsSmoke) smokeInstanceIndices_.push_back(i);
         if (ri.cachedIsInstancePortal) portalInstanceIndices_.push_back(i);
         if (ri.cachedHasParticleEmitters) particleInstanceIndices_.push_back(i);
+        if (ri.cachedEmitsLocalLight) lightInstanceIndices_.push_back(i);
         if (ri.cachedHasAnimation && !ri.cachedDisableAnimation)
             animatedInstanceIndices_.push_back(i);
         else if (ri.cachedHasParticleEmitters)
@@ -306,6 +311,7 @@ void M2Renderer::setInstanceIsGameObject(uint32_t instanceId, bool isGameObject)
     auto idxIt = instanceIndexById.find(instanceId);
     if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) return;
     instances[idxIt->second].isGameObject = isGameObject;
+    markCullRecordStale(idxIt->second);
 }
 
 void M2Renderer::setSkipCollision(uint32_t instanceId, bool skip) {
@@ -343,6 +349,7 @@ void M2Renderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
                        return toRemove.find(inst.id) != toRemove.end();
                    }),
                    instances.end());
+    ++instanceLayoutVersion_;
 
     if (instances.size() != oldSize) {
         rebuildSpatialIndex();
@@ -430,6 +437,7 @@ void M2Renderer::clear() {
     models.clear();
     pinnedModelIds_.clear();
     instances.clear();
+    ++instanceLayoutVersion_;
     spatialGrid.clear();
     instanceIndexById.clear();
     boneSeedInstanceByModel_.clear();
@@ -442,6 +450,7 @@ void M2Renderer::clear() {
     animatedInstanceIndices_.clear();
     particleOnlyInstanceIndices_.clear();
     particleInstanceIndices_.clear();
+    lightInstanceIndices_.clear();
     smokeEmitAccum = 0.0f;
 
     // Clear texture cache so stale textures don't block loads for the next
@@ -463,6 +472,7 @@ void M2Renderer::clearInstances() {
     if (vkCtx_) vkDeviceWaitIdle(vkCtx_->getDevice());
     for (auto& inst : instances) destroyInstanceBones(inst);
     instances.clear();
+    ++instanceLayoutVersion_;
     spatialGrid.clear();
     instanceIndexById.clear();
     boneSeedInstanceByModel_.clear();
@@ -474,6 +484,7 @@ void M2Renderer::clearInstances() {
     animatedInstanceIndices_.clear();
     particleOnlyInstanceIndices_.clear();
     particleInstanceIndices_.clear();
+    lightInstanceIndices_.clear();
     smokeParticles.clear();
     smokeEmitAccum = 0.0f;
 }
@@ -498,6 +509,7 @@ void M2Renderer::rebuildSpatialIndex() {
     animatedInstanceIndices_.clear();
     particleOnlyInstanceIndices_.clear();
     particleInstanceIndices_.clear();
+    lightInstanceIndices_.clear();
 
     for (size_t i = 0; i < instances.size(); i++) {
         auto& inst = instances[i];
@@ -506,6 +518,10 @@ void M2Renderer::rebuildSpatialIndex() {
         // Re-cache model pointer (may have changed after model map modifications)
         auto mdlIt = models.find(inst.modelId);
         inst.cachedModel = (mdlIt != models.end()) ? &mdlIt->second : nullptr;
+        inst.cachedEmitsLocalLight = inst.cachedModel && inst.cachedModel->emitsLocalLight();
+        if (inst.cachedEmitsLocalLight) {
+            lightInstanceIndices_.push_back(i);
+        }
 
         // Rebuild dedup map (skip ground detail)
         if (!inst.cachedIsGroundDetail) {
