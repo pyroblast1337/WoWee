@@ -18,6 +18,8 @@
 
 - The Linux builder image installs `glslc`, the only shader compiler CMake uses. Without it no shader was compiled, the build fell back to the committed `.spv` files, and the eight shaders that have none (grass, HiZ and M2 culling, world-map fog, editor water) were missing from the AppImage
 
+- `asset_extract` and the asset manager open the game's MPQ archives read-only. They passed StormLib no flags, and without `MPQ_OPEN_READ_ONLY` StormLib opens an archive for writing as well, so archives the user cannot write to - on a read-only mount, in another account's install, or marked read-only - failed to open, although neither tool writes to them
+
 ### Documentation
 - The README no longer lists packages per Linux distribution, since a Linux build needs none; the build guide keeps them for native development builds and gains the Fedora list
 
