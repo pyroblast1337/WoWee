@@ -5,10 +5,6 @@
 #
 # The macOS SDK is fetched automatically inside the Docker build from Apple's
 # public software update catalog.  No manual SDK download required.
-#
-# Environment variables:
-#   WOWEE_FFX_SDK_REPO  - FidelityFX SDK git repo URL (passed through to container)
-#   WOWEE_FFX_SDK_REF   - FidelityFX SDK git ref / tag      (passed through to container)
 
 param(
     [switch]$RebuildImage,
@@ -30,8 +26,14 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
+# Is the image there? Asked in a scope of its own, where errors do not stop the
+# script: docker says "No such image" on stderr, which Windows PowerShell takes
+# for one even with 2>$null. The exit code tells, not the output: that is "[]"
+# for no image too.
+& { $ErrorActionPreference = "Continue"; docker image inspect $ImageName 2>$null | Out-Null }
+$imageExists = $LASTEXITCODE -eq 0
+
 # Build the image (skip if already present and -RebuildImage not given)
-$imageExists = docker image inspect $ImageName 2>$null
 if ($RebuildImage -or -not $imageExists) {
     Write-Host "==> Building Docker image: $ImageName"
     Write-Host "    (SDK will be fetched automatically from Apple's catalog)"
@@ -47,21 +49,20 @@ if ($RebuildImage -or -not $imageExists) {
 # Create output directory on the host
 New-Item -ItemType Directory -Force -Path $BuildOutput | Out-Null
 
+# What the version is made from, worked out here: the container builds a copy
+# of the tree without .git. cmake/GitVersion.cmake makes the version the client
+# reports from it.
+$GitDescribe = & "$ScriptDir\git-describe.ps1" $ProjectRoot
+
 Write-Host "==> Starting macOS cross-compile build (arch=$Arch, output: $BuildOutput)"
 
 $dockerArgs = @(
     "run", "--rm",
     "--mount", "type=bind,src=$ProjectRoot,dst=/src,readonly",
     "--mount", "type=bind,src=$BuildOutput,dst=/out",
-    "--env", "MACOS_ARCH=$Arch"
+    "--env", "MACOS_ARCH=$Arch",
+    "--env", "WOWEE_GIT_DESCRIBE=$GitDescribe"
 )
-
-if ($env:WOWEE_FFX_SDK_REPO) {
-    $dockerArgs += @("--env", "WOWEE_FFX_SDK_REPO=$env:WOWEE_FFX_SDK_REPO")
-}
-if ($env:WOWEE_FFX_SDK_REF) {
-    $dockerArgs += @("--env", "WOWEE_FFX_SDK_REF=$env:WOWEE_FFX_SDK_REF")
-}
 
 $dockerArgs += $ImageName
 

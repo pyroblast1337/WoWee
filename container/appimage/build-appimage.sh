@@ -20,7 +20,10 @@
 # bundled: build on the oldest distribution it has to run on.
 #
 # Environment overrides: OUT_DIR (the tools and staging directory), ARCH,
-# VERSION, LINUXDEPLOY, APPIMAGETOOL, and GIT_ROOT, the git checkout the tracked Data/ files and the version come from
+# VERSION, WOWEE_GIT_DESCRIBE (what the version is made from when VERSION is not
+# given, as container/git-describe.sh prints it), LINUXDEPLOY, APPIMAGETOOL,
+# APPIMAGE_RUNTIME (the runtime file for appimagetool's --runtime-file), and
+# GIT_ROOT, the git checkout the tracked Data/ files and the version come from
 # when this script's own tree has no .git.
 set -euo pipefail
 
@@ -36,9 +39,22 @@ GIT_ROOT="${GIT_ROOT:-$SRC_DIR}"
 # safe.directory: the checkout may be a bind mount owned by another user.
 git_root() { git -c safe.directory='*' -C "$GIT_ROOT" "$@"; }
 
-VERSION="${VERSION:-$(git_root describe --tags --always --dirty 2>/dev/null || echo dev)}"
+# The version in the file name: VERSION when given, as the release workflow gives
+# the tag. Else what `git describe --tags --always --dirty` would say, made from
+# the long form container/git-describe.sh prints, as the client's own version is
+# (cmake/GitVersion.cmake), less a tagged commit's "-0-g<commit>". Unlike git's
+# --dirty, that does not count the shaders the build compiles into the source
+# tree as changes. A container build, having no git, is given the long form in
+# WOWEE_GIT_DESCRIBE.
+if [ -z "${VERSION:-}" ]; then
+    DESCRIBE="${WOWEE_GIT_DESCRIBE:-$("$HERE/../git-describe.sh" "$GIT_ROOT" || true)}"
+    VERSION="$(sed -E 's/-0-g[0-9a-f]+(-dirty)?$/\1/' <<<"$DESCRIBE")"
+fi
+VERSION="${VERSION:-dev}"
 
-# Pinned, and checked against these hashes after download.
+# Pinned, and checked against these hashes after download. The container
+# image carries the same two releases, fetched by container/builder-linux.Dockerfile,
+# and sets LINUXDEPLOY and APPIMAGETOOL to them: change both together.
 LINUXDEPLOY_TAG=1-alpha-20250213-2
 APPIMAGETOOL_TAG=1.9.1
 declare -A LINUXDEPLOY_SHA256=(
@@ -116,14 +132,24 @@ cp -a "$BIN_DIR/assets" "$APP_BIN/assets"
 rm -rf "$APP_BIN/assets/Original Music"
 
 # Data/: only the tracked expansion profiles; a development tree can also hold
-# a multi-gigabyte extraction there.
+# a multi-gigabyte extraction there. With no git to ask, as in the container
+# image, take the files .gitignore lets through, which are the tracked ones:
+# Data/opcodes/ and the five profile files of each Data/expansions/<name>/.
 if git_root rev-parse --git-dir >/dev/null 2>&1; then
     git_root ls-files -z Data \
         | tar -C "$GIT_ROOT" --null -T - -cf - \
         | tar -C "$APP_BIN" -xf -
 else
-    echo "note: not a git checkout, copying all of Data/." >&2
-    cp -a "$SRC_DIR/Data" "$APP_BIN/Data"
+    echo "note: not a git checkout, copying Data/opcodes/ and the expansion profiles." >&2
+    (
+        cd "$SRC_DIR"
+        { find Data/opcodes -type f -print0
+          find Data/expansions -mindepth 2 -maxdepth 2 -type f \
+              \( -name expansion.json -o -name opcodes.json \
+                 -o -name update_fields.json -o -name dbc_layouts.json \
+                 -o -name movement_sequences.json \) -print0
+        } | tar --null -T - -cf -
+    ) | tar -C "$APP_BIN" -xf -
 fi
 
 if [ -d "$BIN_DIR/addons" ]; then
@@ -143,8 +169,15 @@ cp "$SRC_DIR/assets/Wowee.png" "$OUT_DIR/wowee.png"
 # one for a library no package owns (SDL3, when not installed as a package as
 # the builder image does). awk rather than grep -v: awk always succeeds, so
 # with pipefail the pipeline's status is linuxdeploy's.
+#
+# linuxdeploy also copies the dependencies of the libraries it leaves to the
+# system (its excludelist): libXau and libXdmcp of libxcb, libgraphite2 of
+# libharfbuzz. Nothing in the AppImage links them, and the system's libxcb and
+# libharfbuzz load the system's own, so they are left out.
 echo "note: hiding linuxdeploy's 'Could not find copyright files' warnings for the client, its tools and the icon; their licence is added below." >&2
 "$LINUXDEPLOY" --appdir "$APPDIR" \
+    --exclude-library 'libXau.so*' --exclude-library 'libXdmcp.so*' \
+    --exclude-library 'libgraphite2.so*' \
     --executable "$APP_BIN/wowee" ${EXTRA_EXECUTABLES[@]+"${EXTRA_EXECUTABLES[@]}"} \
     --desktop-file "$HERE/wowee.desktop" \
     --icon-file "$OUT_DIR/wowee.png" \
@@ -154,8 +187,8 @@ echo "note: hiding linuxdeploy's 'Could not find copyright files' warnings for t
           'index($0, bin) == 0 && index($0, icon) == 0 { print; fflush() }'
 
 # Licences for what no package supplied: this project's own, and SDL3's when it
-# was not installed as a package, as in a native build (in the container
-# linuxdeploy copied it).
+# was built from source, as on Ubuntu 24.04 (a packaged SDL3's, linuxdeploy
+# copied already).
 DOC_DIR="$APPDIR/usr/share/doc"
 install -d "$DOC_DIR/wowee"
 install -m 644 "$SRC_DIR/LICENSE" "$SRC_DIR/NOTICE" "$DOC_DIR/wowee/"
@@ -179,5 +212,9 @@ rm -f "$APPDIR"/usr/lib/libvulkan.so*
 # ---- Pack ----
 OUTPUT="$BUILD_DIR/wowee-$VERSION-$ARCH.AppImage"
 rm -f "$BUILD_DIR"/wowee-*.AppImage
-ARCH="$ARCH" VERSION="$VERSION" "$APPIMAGETOOL" --no-appstream "$APPDIR" "$OUTPUT"
+# The runtime, the executable at the front of the AppImage: appimagetool
+# downloads the current one itself unless it is given a file. The container
+# image, which has no CA bundle to download with, gives it a pinned one.
+ARCH="$ARCH" VERSION="$VERSION" "$APPIMAGETOOL" --no-appstream \
+    ${APPIMAGE_RUNTIME:+--runtime-file "$APPIMAGE_RUNTIME"} "$APPDIR" "$OUTPUT"
 echo "Built $OUTPUT"

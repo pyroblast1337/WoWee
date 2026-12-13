@@ -165,6 +165,7 @@ bool WoweeTerrainLoader::loadMetadata(const std::string& wotPath, ADTTerrain& te
                 if (wci < 0 || wci >= 256) continue;
                 ADTTerrain::WaterLayer wl;
                 wl.liquidType = w.value("type", 0u);
+                wl.flags = 0;
                 // Known WoW liquid types: 0=water, 1=ocean, 2=magma, 3=slime.
                 // Out-of-range values would default to plain water in render
                 // but might break server-side liquid behaviour.

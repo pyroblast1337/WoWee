@@ -5,16 +5,32 @@
 ### Changed
 - **Linux builds are AppImages.** The release workflow, the CI build and `container/run-linux.sh` and `.ps1` now produce one `wowee-<version>-<arch>.AppImage` instead of the `.tar.gz` release archive, the `.deb` CI artifact and the loose `build/linux` tree. It carries its libraries; the Vulkan loader and driver come from the system. `asset_extract` and the asset manager run from it as `--asset-extract` and `--asset-manager`. The container build keeps its CMake build tree in the Docker volume `wowee-linux-build` and rebuilds an existing builder image once, since it has no revision label. `container/appimage/build-appimage.sh` makes an AppImage from any build tree
 
-- The AppImage carries this project's `LICENSE` and `NOTICE` and SDL3's licence under `usr/share/doc`; the builder image installs SDL3 as a `.deb` so linuxdeploy finds its licence through dpkg. The build hides linuxdeploy's "Could not find copyright files" warnings for the client, its tools and the icon, which no package owns and whose licence is the project's own; any other warning stays
+- The AppImage carries this project's `LICENSE` and `NOTICE` and SDL3's licence under `usr/share/doc`; the builder image installs SDL3 from Ubuntu's packages, so linuxdeploy finds its licence through dpkg. The build hides linuxdeploy's "Could not find copyright files" warnings for the client, its tools and the icon, which no package owns and whose licence is the project's own; any other warning stays
 
 - The Linux container build no longer compiles the unit tests (`-DWOWEE_BUILD_TESTS=OFF`): nothing in it ran them, and they were about 900 of the 1,490 build steps. CI still builds and runs them
 
 - The AppImage prints a clear message, with the package to install for Debian, Ubuntu, Fedora and Arch, when the Vulkan loader (`libvulkan.so.1`) is missing, in place of the dynamic linker's "error while loading shared libraries"
 
+- **The Linux builds moved to Ubuntu 26.04 and its SDL3.** The container image and the Linux jobs of the build, release and security workflows run on Ubuntu 26.04 and install SDL3 3.4 as `libsdl3-dev`, where they built SDL 3.2.24 from source. The AppImages, the release ones included, now need glibc 2.43 or newer (Ubuntu 26.04, Fedora 44 and later). Ubuntu's SDL3 links the X11, Wayland and audio libraries it uses where the one built here loaded those it found, so the AppImage carries some of them (libdecor, libpulse, libxkbcommon, the X11 extensions) and needs the rest from the system: libX11, libwayland-client, libasound, libdrm, libgbm and libfribidi, which desktops have. Its launcher points the libdecor it carries to the system's plugins on Fedora, openSUSE and Arch, so windows keep their title bar under GNOME on Wayland
+
+- The Linux container build needs no network access, and its image has no git, curl or CA bundle. linuxdeploy, appimagetool and the AppImage runtime come with the image at pinned versions checked against their SHA-256 hashes, and an empty `mesa-libgallium` package stands in for the shared core of the Mesa drivers and the LLVM it brings, some 210 MB that SDL3's dependency on libgbm would otherwise add and that no build loads. A build tree in the `wowee-linux-build` volume that an image with another distribution or compiler left is started over
+
+- The container builds no longer fetch or copy the FidelityFX SDKs: the AMD backends are off by default and none of the builds turns them on. `WOWEE_FFX_SDK_REPO` and `WOWEE_FFX_SDK_REF` now apply only to `build.sh`, `rebuild.sh` and their PowerShell twins
+
+- Cloning with submodules, `git submodule update` and the CI checkouts no longer fetch `extern/FidelityFX-FSR2`, about 43 MB of mostly Windows tools and sample media, and with `--recursive` AMD's Cauldron framework and its media as well. Like `extern/FidelityFX-SDK`, it is marked `update = none`; the build scripts still fetch it when it is missing
+
 ### Fixed
 - AppImage packaging stops immediately when downloading or verifying a packaging tool fails. Addon saved variables now live under the user's config directory instead of beside addon code, so bundled addons retain their settings in the read-only AppImage. Existing settings beside addons are read until saved in the new location.
 
-- The Linux builder image installs `ca-certificates`. `git` is installed without its recommended packages, so the image had no CA bundle and the `git clone` of SDL3 (and of the FidelityFX SDKs in `build-linux.sh`) failed certificate verification
+- The Linux container build failed certificate verification on its `git clone` of SDL3 and of the FidelityFX SDKs: `git` was installed without its recommended packages, the CA bundle among them. It clones nothing now
+
+- **Container builds reported their version as "unknown".** The copy of the tree they build has no `.git`, and the Linux image no git, so the `run-*` scripts now work out what the version is made from with the host's git (`container/git-describe.sh` and `.ps1`) and pass it in
+
+- A build from a tree with uncommitted changes says so, and names the commit they were made on: `v3.1.56 (4ea3aba8 with uncommitted changes, built 2026-12-13)`. The compiled shaders, which a build rewrites in the source tree, do not count, so they no longer put `-dirty` into the name of a CI AppImage either. Nor do line endings, which Git for Windows checks out as CRLF: MSYS2's git, which CMake finds in the Windows builds, would otherwise call every text file changed
+
+- The editor builds with GCC 15, as on Ubuntu 26.04, which stopped at two of its warnings under `-Werror`. A water layer read from a terrain JSON file kept an uninitialised flags field, now 0 as wherever else a layer is made; and the one-tile map of `--gen-world-map-arena` tripped a false `-Wstringop-overflow`
+
+- `run-macos.ps1` and `run-windows.ps1` did not build their image on the first run: they took the `[]` that `docker image inspect` prints when there is no image for one. Under Windows PowerShell 5.1 they and `run-linux.ps1` stopped at that check instead, at docker's "No such image" on stderr
 
 - The Linux builder image installs `glslc`, the only shader compiler CMake uses. Without it no shader was compiled, the build fell back to the committed `.spv` files, and the eight shaders that have none (grass, HiZ and M2 culling, world-map fog, editor water) were missing from the AppImage
 

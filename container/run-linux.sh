@@ -11,8 +11,6 @@
 # starts over.
 #
 # Environment variables:
-#   WOWEE_FFX_SDK_REPO  - FidelityFX SDK git repo URL (passed through to container)
-#   WOWEE_FFX_SDK_REF   - FidelityFX SDK git ref / tag      (passed through to container)
 #   REBUILD_IMAGE       - Set to 1 to force a fresh docker build (same as --rebuild-image)
 
 set -euo pipefail
@@ -26,7 +24,7 @@ BUILD_OUTPUT="${PROJECT_ROOT}/build/linux"
 
 # Revision label of the builder image: an image without the current one is
 # rebuilt instead of run. Changing it rebuilds every existing image.
-IMAGE_REV="appimage-1"
+IMAGE_REV="ubuntu-26.04"
 
 # Parse arguments
 REBUILD_IMAGE="${REBUILD_IMAGE:-0}"
@@ -44,8 +42,8 @@ if ! command -v docker &>/dev/null; then
 fi
 
 image_is_current() {
-  docker image inspect --format '{{.Config.Labels}}' "$IMAGE_NAME" 2>/dev/null \
-    | grep -q "wowee.builder.rev:${IMAGE_REV}"
+  [[ "$(docker image inspect --format '{{index .Config.Labels "wowee.builder.rev"}}' \
+        "$IMAGE_NAME" 2>/dev/null)" == "$IMAGE_REV" ]]
 }
 
 # Build the image (skip if present, current, and --rebuild-image not given)
@@ -63,14 +61,18 @@ fi
 # Create output directory on the host
 mkdir -p "$BUILD_OUTPUT"
 
+# What the version is made from, worked out here as the image has no git (and a
+# worktree's .git points outside the mount): the AppImage is named after it,
+# and cmake/GitVersion.cmake makes the version the client reports from it.
+WOWEE_GIT_DESCRIBE="$("${SCRIPT_DIR}/git-describe.sh" "${PROJECT_ROOT}")"
+
 echo "==> Starting Linux build (output: ${BUILD_OUTPUT})"
 
 docker run --rm \
   --mount "type=bind,src=${PROJECT_ROOT},dst=/src,readonly" \
   --mount "type=bind,src=${BUILD_OUTPUT},dst=/out" \
   --mount "type=volume,src=${BUILD_VOLUME},dst=/build" \
-  ${WOWEE_FFX_SDK_REPO:+--env "WOWEE_FFX_SDK_REPO=${WOWEE_FFX_SDK_REPO}"} \
-  ${WOWEE_FFX_SDK_REF:+--env "WOWEE_FFX_SDK_REF=${WOWEE_FFX_SDK_REF}"} \
+  --env "WOWEE_GIT_DESCRIBE=${WOWEE_GIT_DESCRIBE}" \
   "$IMAGE_NAME"
 
 # An unmatched pattern must give an empty array, not itself, for the check below.

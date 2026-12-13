@@ -8,10 +8,6 @@
 # The CMake build tree is kept in the Docker volume wowee-linux-build, so a
 # second run compiles only what changed. `docker volume rm wowee-linux-build`
 # starts over.
-#
-# Environment variables:
-#   WOWEE_FFX_SDK_REPO  - FidelityFX SDK git repo URL (passed through to container)
-#   WOWEE_FFX_SDK_REF   - FidelityFX SDK git ref / tag      (passed through to container)
 
 param(
     [switch]$RebuildImage
@@ -28,7 +24,7 @@ $BuildOutput = "$ProjectRoot\build\linux"
 
 # Revision label of the builder image: an image without the current one is
 # rebuilt instead of run. Changing it rebuilds every existing image.
-$ImageRev    = "appimage-1"
+$ImageRev    = "ubuntu-26.04"
 
 # Verify Docker is available
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
@@ -36,9 +32,11 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-# Is the image there, and does it carry the current revision label?
-$labels = docker image inspect --format '{{.Config.Labels}}' $ImageName 2>$null
-$imageCurrent = ($LASTEXITCODE -eq 0) -and ("$labels" -like "*wowee.builder.rev:$ImageRev*")
+# Is the image there, and does it carry the current revision label? Asked in a
+# scope of its own, where errors do not stop the script: docker says "No such
+# image" on stderr, which Windows PowerShell takes for one even with 2>$null.
+$labels = & { $ErrorActionPreference = "Continue"; docker image inspect --format '{{json .Config.Labels}}' $ImageName 2>$null }
+$imageCurrent = ($LASTEXITCODE -eq 0) -and (($labels | ConvertFrom-Json).'wowee.builder.rev' -eq $ImageRev)
 
 # Build the image (skip if present, current, and -RebuildImage not given)
 if ($RebuildImage -or -not $imageCurrent) {
@@ -56,23 +54,21 @@ if ($RebuildImage -or -not $imageCurrent) {
 # Create output directory on the host
 New-Item -ItemType Directory -Force -Path $BuildOutput | Out-Null
 
+# What the version is made from, worked out here as the image has no git: the
+# AppImage is named after it, and cmake/GitVersion.cmake makes the version the
+# client reports from it.
+$GitDescribe = & "$ScriptDir\git-describe.ps1" $ProjectRoot
+
 Write-Host "==> Starting Linux build (output: $BuildOutput)"
 
 $dockerArgs = @(
     "run", "--rm",
     "--mount", "type=bind,src=$ProjectRoot,dst=/src,readonly",
     "--mount", "type=bind,src=$BuildOutput,dst=/out",
-    "--mount", "type=volume,src=$BuildVolume,dst=/build"
+    "--mount", "type=volume,src=$BuildVolume,dst=/build",
+    "--env", "WOWEE_GIT_DESCRIBE=$GitDescribe",
+    $ImageName
 )
-
-if ($env:WOWEE_FFX_SDK_REPO) {
-    $dockerArgs += @("--env", "WOWEE_FFX_SDK_REPO=$env:WOWEE_FFX_SDK_REPO")
-}
-if ($env:WOWEE_FFX_SDK_REF) {
-    $dockerArgs += @("--env", "WOWEE_FFX_SDK_REF=$env:WOWEE_FFX_SDK_REF")
-}
-
-$dockerArgs += $ImageName
 
 & docker @dockerArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -171,8 +171,10 @@ WoweeWorldMap WoweeWorldMapLoader::makeArena(const std::string& mapName) {
     m.name = mapName;
     m.worldType = WoweeWorldMap::Arena;
     m.gridSize = 1;
-    m.tileBitmap.assign(bitmapBytesFor(1), 0);
-    m.setTile(0, 0, true);
+    // The one tile is bit 0 of the one byte. Not set with setTile(0, 0, true):
+    // GCC 15 inlines it here and takes the resize it never reaches for a write
+    // past the end of the vector (-Wstringop-overflow, an error under -Werror).
+    m.tileBitmap.assign(bitmapBytesFor(1), 0x01);
     return m;
 }
 
