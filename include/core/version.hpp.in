@@ -11,8 +11,10 @@ inline constexpr const char* kVersion = "@WOWEE_GIT_VERSION@";
 inline constexpr const char* kBuildDate = "@WOWEE_BUILD_DATE@";
 
 // "v2.0.3-preview (built 2026-07-12)" - what the login screen and settings show.
+// With uncommitted changes, it names the commit they were made on:
+// "v2.0.3-preview (1a2b3c4d with uncommitted changes, built 2026-07-12)".
 inline constexpr const char* kVersionString =
-    "@WOWEE_GIT_VERSION@ (built @WOWEE_BUILD_DATE@)";
+    "@WOWEE_GIT_VERSION@ (@WOWEE_GIT_CHANGES@built @WOWEE_BUILD_DATE@)";
 
 } // namespace core
 } // namespace wowee
