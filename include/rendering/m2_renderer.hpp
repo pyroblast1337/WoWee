@@ -560,6 +560,9 @@ public:
     /// skipToEnd puts the model there immediately, which is what a door that
     /// was already open when it came into view wants - the swing belongs to
     /// the moment it opens, not to the moment it is first seen.
+    ///
+    /// Asking again for the pose the model already holds changes nothing: the
+    /// server may say twice that a door is shut, and it swings only once.
     void setInstanceAnimationHeld(uint32_t instanceId, uint32_t animationId,
                                   bool skipToEnd);
 

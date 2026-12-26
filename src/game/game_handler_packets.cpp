@@ -538,19 +538,22 @@ void GameHandler::registerCoreOpcodes() {
         Opcode::SMSG_DYNAMIC_DROP_ROLL_RESULT, Opcode::SMSG_DESTRUCTIBLE_BUILDING_DAMAGE,
     }) { registerSkipHandler(op); }
 
-    // Game object despawn animation - reset state to closed before actual despawn
-    dispatchTable_[Opcode::SMSG_GAMEOBJECT_DESPAWN_ANIM] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(8)) return;
-        uint64_t guid = packet.readUInt64();
-        // Trigger a CLOSE animation / freeze before the object is removed
-        if (gameObjectStateCallback_) gameObjectStateCallback_(guid, 0);
-    };
-    // Game object reset state - return to READY(closed) state
-    dispatchTable_[Opcode::SMSG_GAMEOBJECT_RESET_STATE] = [this](network::Packet& packet) {
-        if (!packet.hasRemaining(8)) return;
-        uint64_t guid = packet.readUInt64();
-        if (gameObjectStateCallback_) gameObjectStateCallback_(guid, 0);
-    };
+    // Both say that a game object goes back to its closed pose. The first is
+    // named for an object about to disappear, but servers also send it when an
+    // open door shuts itself, and that door stays.
+    //
+    // READY is 1. Zero is ACTIVE, which draws the door open again and lets the
+    // player walk through it.
+    for (auto op : {
+        Opcode::SMSG_GAMEOBJECT_DESPAWN_ANIM, Opcode::SMSG_GAMEOBJECT_RESET_STATE,
+    }) {
+        dispatchTable_[op] = [this](network::Packet& packet) {
+            constexpr uint8_t GO_STATE_READY = 1;
+            if (!packet.hasRemaining(8)) return;
+            const uint64_t guid = packet.readUInt64();
+            if (gameObjectStateCallback_) gameObjectStateCallback_(guid, GO_STATE_READY);
+        };
+    }
     dispatchTable_[Opcode::SMSG_FORCED_DEATH_UPDATE] = [this](network::Packet& packet) {
         playerDead_ = true;
         corpseX_ = movementInfo.y;
