@@ -367,6 +367,9 @@ struct M2Instance {
     float afloatRecheck = 0.0f;
     bool skipCollision = false;    // Fully non-collidable visual/effect instance
     bool skipWallCollision = false; // Keep authored floors, suppress only wall blocking
+    /// Its collision mesh stops the player, as a shut door does. Other meshes
+    /// only slow them down.
+    bool solidCollision = false;
     /// +1 playing forward, -1 playing back. See M2ModelGPU::pingPongAnim.
     float animDir = 1.0f;
     /// The reversing clock, for the bones named in pingPongBones. The ordinary
@@ -619,6 +622,7 @@ public:
     void setInstanceIsGameObject(uint32_t instanceId, bool isGameObject);
     void setSkipCollision(uint32_t instanceId, bool skip);
     void setSkipWallCollision(uint32_t instanceId, bool skip);
+    void setSolidCollision(uint32_t instanceId, bool solid);
     void clear();
     /** Drop all instances but keep models in GPU memory. Cheap path for the
      *  editor's rebuild loop where the same model is re-instanced repeatedly. */

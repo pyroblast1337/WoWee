@@ -314,6 +314,12 @@ void M2Renderer::setSkipWallCollision(uint32_t instanceId, bool skip) {
     }
 }
 
+void M2Renderer::setSolidCollision(uint32_t instanceId, bool solid) {
+    auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end()) return;
+    instances[idxIt->second].solidCollision = solid;
+}
+
 void M2Renderer::removeInstances(const std::vector<uint32_t>& instanceIds) {
     if (instanceIds.empty() || instances.empty()) {
         return;
@@ -1218,6 +1224,26 @@ bool M2Renderer::checkCollision(const glm::vec3& from, const glm::vec3& to,
             constexpr float MAX_TOTAL_PUSH = 0.02f; // Cap total push per instance
             bool pushed = false;
             float totalPushX = 0.0f, totalPushY = 0.0f;
+
+            if (instance.solidCollision) {
+                constexpr float STEP_HEIGHT = 1.0f;
+                const float bandMin = localPos.z + STEP_HEIGHT / instance.scale;
+                const float bandMax = localPos.z + PLAYER_HEIGHT / instance.scale;
+                // Twice, because sliding off one face can lead into another
+                // that was already checked.
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (uint32_t ti : tl_m2_collisionTriScratch) {
+                        if (ti >= model.collision.triCount) continue;
+                        const auto& verts = model.collision.vertices;
+                        const auto& idx   = model.collision.indices;
+                        pushed |= blockStepAtSolidFace(
+                            localFrom, localPos, verts[idx[ti * 3]],
+                            verts[idx[ti * 3 + 1]], verts[idx[ti * 3 + 2]],
+                            localRadius, bandMin, bandMax);
+                    }
+                }
+                tl_m2_collisionTriScratch.clear();  // nothing left for the gentle push
+            }
 
             for (uint32_t ti : tl_m2_collisionTriScratch) {
                 if (ti >= model.collision.triCount) continue;

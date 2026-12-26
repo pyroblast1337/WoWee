@@ -15,6 +15,8 @@
 /// method in the building one.
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 #include <glm/glm.hpp>
 
@@ -59,6 +61,65 @@ inline float rayTriangleIntersect(const glm::vec3& origin, const glm::vec3& dir,
 
     const float t = f * glm::dot(e2, q);
     return t > EPSILON ? t : -1.0f;  // behind the origin counts as a miss
+}
+
+/// Keep a body, an upright cylinder of `radius`, on its own side of a face that
+/// looks outward from something solid. Moves `to` out along the face's normal,
+/// so the body slides along it, and returns true when it had to.
+///
+/// Only the part of the face between `bandMin` and `bandMax` counts, the
+/// heights the body cannot step over or pass under.
+///
+/// One-way on purpose, unlike the ray test above. A body behind the face is
+/// inside the solid - a door was shut on it - and has to be able to walk out.
+/// One already nearer than `radius` stays where it is but comes no nearer.
+inline bool blockStepAtSolidFace(const glm::vec3& from, glm::vec3& to,
+                                 const glm::vec3& v0, const glm::vec3& v1,
+                                 const glm::vec3& v2, float radius,
+                                 float bandMin, float bandMax) {
+    const glm::vec3 cross = glm::cross(v1 - v0, v2 - v0);
+    const glm::vec2 flat(cross.x, cross.y);
+    const float flatLen = std::sqrt(glm::dot(flat, flat));
+    if (flatLen < 1e-6f) return false;  // a floor or a ceiling
+    const glm::vec2 normal = flat / flatLen;
+    const glm::vec2 along(-normal.y, normal.x);
+
+    // How far out the face reaches within the band, and from where to where.
+    constexpr float INF = std::numeric_limits<float>::infinity();
+    float face = -INF, sideMin = INF, sideMax = -INF;
+    const auto addPoint = [&](const glm::vec3& p) {
+        const glm::vec2 xy(p.x, p.y);
+        const float side = glm::dot(xy, along);
+        face = std::max(face, glm::dot(xy, normal));
+        sideMin = std::min(sideMin, side);
+        sideMax = std::max(sideMax, side);
+    };
+    const auto addEdge = [&](const glm::vec3& a, const glm::vec3& b) {
+        if (a.z >= bandMin && a.z <= bandMax) addPoint(a);
+        for (const float z : {bandMin, bandMax}) {
+            if ((a.z < z) != (b.z < z)) addPoint(glm::mix(a, b, (z - a.z) / (b.z - a.z)));
+        }
+    };
+    addEdge(v0, v1);
+    addEdge(v1, v2);
+    addEdge(v2, v0);
+    if (sideMin > sideMax) return false;  // wholly above or below the band
+
+    const glm::vec2 fromXY(from.x, from.y);
+    const glm::vec2 toXY(to.x, to.y);
+    const float before = glm::dot(fromXY, normal) - face;
+    const float after = glm::dot(toXY, normal) - face;
+    const float keep = std::min(before, radius);
+    if (before < 0.0f || after >= keep) return false;
+
+    // Where the step meets the face, so that one going past its end is let by.
+    const float t = (before - keep) / (before - after);
+    const float side = glm::dot(glm::mix(fromXY, toXY, t), along);
+    if (side <= sideMin - radius || side >= sideMax + radius) return false;
+
+    to.x += normal.x * (keep - after);
+    to.y += normal.y * (keep - after);
+    return true;
 }
 
 /// The sphere a collision query is restricted to, so that a query near the

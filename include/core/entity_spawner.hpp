@@ -597,7 +597,11 @@ private:
         uint32_t modelId = 0;
         uint32_t instanceId = 0;
         bool isWmo = false;
+        /// The last state applied, for a door whose type arrives after it.
+        std::optional<uint8_t> state{};
     };
+    /// Lets the player through an open door and stops them at a shut one.
+    void applyDoorCollision(uint32_t instanceId, uint32_t goType, uint8_t goState);
     // Game objects spawned before their type was known, keyed by entry. Each is
     // frozen on the conservative assumption that it is state-driven until the
     // query response says otherwise.

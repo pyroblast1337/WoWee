@@ -2005,6 +2005,11 @@ bool gameObjectPoseIsStateDriven(uint32_t goType) {
     }
 }
 
+// Game object types that are a way through when open.
+bool isDoorType(uint32_t goType) {
+    return goType == 0 || goType == 35;  // DOOR, TRAPDOOR
+}
+
 } // namespace
 
 void EntitySpawner::applyGameObjectAnimationPolicy(uint64_t guid, uint32_t entry,
@@ -2043,6 +2048,7 @@ void EntitySpawner::applyGameObjectState(uint64_t guid, uint8_t goState) {
     if (!m2) return;
 
     const uint32_t instanceId = it->second.instanceId;
+    it->second.state = goState;
     // Canonical GOState: 0 ACTIVE (open), 1 READY (closed), 2 ACTIVE_ALTERNATIVE
     // (destroyed). The animation ids are the game's own: OPEN, CLOSE, DESTROY.
     const uint32_t anim = goState == 0 ? 148u : (goState == 2 ? 149u : 146u);
@@ -2050,15 +2056,6 @@ void EntitySpawner::applyGameObjectState(uint64_t guid, uint8_t goState) {
     // belongs to the moment a door opens, not to the moment it is first seen.
     const bool skipToEnd = gameObjectPendingState_.erase(guid) > 0;
 
-    // Whether an open pose should also stop blocking.
-    //
-    // An M2's collision is a static list of triangles and does not follow the
-    // bones, so a door that swings open keeps its collision in the shut
-    // position and the doorway stays as solid as it ever was. That is what
-    // "the lift door did not open" was from the player's side: the log has
-    // them blocked by UNDEADELEVATORDOOR with nothing else in the way. Only
-    // for the types that are actually a way through - a chest with its lid up
-    // is still a chest to walk into.
     uint32_t goType = 0xFFFFFFFFu;
     if (gameHandler_) {
         if (auto entity = gameHandler_->getEntityManager().getEntity(guid)) {
@@ -2071,8 +2068,8 @@ void EntitySpawner::applyGameObjectState(uint64_t guid, uint8_t goState) {
             }
         }
     }
-    if (goType == 0u || goType == 35u) {   // DOOR, TRAPDOOR
-        m2->setSkipCollision(instanceId, goState == 0);
+    if (isDoorType(goType)) {
+        applyDoorCollision(instanceId, goType, goState);
         // Said for the first few, because a door that never opens and a door
         // the server never tells us to open look identical from in front of
         // it. A lift door is meant to cycle at each level; if these lines
@@ -2106,6 +2103,25 @@ void EntitySpawner::applyGameObjectState(uint64_t guid, uint8_t goState) {
     m2->setInstanceAnimationFrozen(instanceId, goState != 0);
 }
 
+void EntitySpawner::applyDoorCollision(uint32_t instanceId, uint32_t goType, uint8_t goState) {
+    auto* m2 = renderer_ ? renderer_->getM2Renderer() : nullptr;
+    // Only the types that are a way through: a chest with its lid up is still
+    // a chest to walk into.
+    if (!m2 || !isDoorType(goType)) return;
+
+    // An M2's collision is a static list of triangles and does not follow the
+    // bones, so a door that swings open keeps its collision in the shut
+    // position and the doorway stays as solid as it ever was. That is what
+    // "the lift door did not open" was from the player's side: the log has
+    // them blocked by UNDEADELEVATORDOOR with nothing else in the way.
+    m2->setSkipCollision(instanceId, goState == 0);
+    // Shut, it is solid only if it has an OPEN sequence. The lift doors of
+    // Undercity and Ironforge have none, and a server that never opens them
+    // would shut the player out for good.
+    m2->setSolidCollision(instanceId,
+                          goState == 1 && m2->hasAnimation(instanceId, rendering::anim::OPEN));
+}
+
 void EntitySpawner::onGameObjectInfoReceived(uint32_t entry) {
     auto it = gameObjectPendingAnimPolicy_.find(entry);
     if (it == gameObjectPendingAnimPolicy_.end()) return;
@@ -2119,6 +2135,14 @@ void EntitySpawner::onGameObjectInfoReceived(uint32_t entry) {
         }
         LOG_DEBUG("GO animation policy resolved: entry=", entry,
                   " type=", info->type, " unfroze ", it->second.size(), " instance(s)");
+    }
+    if (info && isDoorType(info->type)) {
+        for (const auto& [guid, object] : gameObjectInstances_) {
+            if (!object.state) continue;
+            if (std::find(it->second.begin(), it->second.end(), object.instanceId) ==
+                it->second.end()) continue;
+            applyDoorCollision(object.instanceId, info->type, *object.state);
+        }
     }
     gameObjectPendingAnimPolicy_.erase(it);
 }

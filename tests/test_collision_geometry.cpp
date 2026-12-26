@@ -9,13 +9,16 @@
 // hand for the ray test - rather than by calling the functions a second way.
 #include <catch_amalgamated.hpp>
 
+#include <array>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #include <glm/glm.hpp>
 
 #include "rendering/collision_geometry.hpp"
 
+using wowee::rendering::blockStepAtSolidFace;
 using wowee::rendering::CollisionFocus;
 using wowee::rendering::pointAABBDistanceSq;
 using wowee::rendering::rayTriangleIntersect;
@@ -195,4 +198,103 @@ TEST_CASE("a focus measures to the box, not to its centre", "[collision]") {
         CHECK_FALSE(focus.excludes({10.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}));
         CHECK(focus.excludes({10.001f, 0.0f, 0.0f}, {10.001f, 0.0f, 0.0f}));
     }
+}
+
+namespace {
+
+/// A shut door: 4 wide along x, 0.4 thick around y = 0, 5 high, its four wall
+/// faces wound to look outward as the models' own meshes are.
+struct Door {
+    std::vector<std::array<glm::vec3, 3>> faces;
+
+    Door() {
+        const auto wall = [this](glm::vec2 a, glm::vec2 b) {
+            const glm::vec3 a0(a, 0.0f), b0(b, 0.0f), a1(a, 5.0f), b1(b, 5.0f);
+            faces.push_back({a0, b0, b1});
+            faces.push_back({a0, b1, a1});
+        };
+        wall({-2.0f, -0.2f}, {2.0f, -0.2f});
+        wall({2.0f, -0.2f}, {2.0f, 0.2f});
+        wall({2.0f, 0.2f}, {-2.0f, 0.2f});
+        wall({-2.0f, 0.2f}, {-2.0f, -0.2f});
+    }
+
+    /// One step of a body with radius 0.5, checked as the doodad renderer does.
+    [[nodiscard]] glm::vec3 step(const glm::vec3& from, glm::vec3 to) const {
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& f : faces) {
+                blockStepAtSolidFace(from, to, f[0], f[1], f[2], 0.5f, to.z + 1.0f, to.z + 2.0f);
+            }
+        }
+        return to;
+    }
+
+    /// Many steps in one direction, as when a key is held down.
+    [[nodiscard]] glm::vec3 walk(glm::vec3 at, const glm::vec3& delta, int steps) const {
+        for (int i = 0; i < steps; ++i) at = step(at, at + delta);
+        return at;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("a shut door stops a body from either side", "[collision][door]") {
+    const Door door;
+    // 0.2 of door and 0.5 of body.
+    CHECK(door.walk({0, -3, 0}, {0, 0.3f, 0}, 60).y == Catch::Approx(-0.7f));
+    CHECK(door.walk({0, 3, 0}, {0, -0.3f, 0}, 60).y == Catch::Approx(0.7f));
+
+    SECTION("however long the step is") {
+        CHECK(door.step({0, -3, 0}, {0, 3, 0}).y == Catch::Approx(-0.7f));
+    }
+    SECTION("and however slow it is") {
+        CHECK(door.walk({0, -1, 0}, {0, 0.011f, 0}, 500).y == Catch::Approx(-0.7f));
+    }
+    SECTION("and a body walking at it aslant slides along it, then past its end") {
+        const glm::vec3 along = door.walk({0, -0.7f, 0}, {0.1f, 0.1f, 0}, 10);
+        CHECK(along.x == Catch::Approx(1.0f));
+        CHECK(along.y == Catch::Approx(-0.7f));
+        CHECK(door.walk({0, -0.7f, 0}, {0.1f, 0.1f, 0}, 60).y > 1.0f);
+    }
+}
+
+TEST_CASE("a shut door leaves everything beside it alone", "[collision][door]") {
+    const Door door;
+    // Past the end, over the top and under it.
+    for (const glm::vec3 from : {glm::vec3(2.6f, -3, 0), glm::vec3(0, -3, 4.5f),
+                                 glm::vec3(0, -3, -2.5f)}) {
+        const glm::vec3 to = from + glm::vec3(0, 6, 0);
+        CHECK(door.step(from, to) == to);
+    }
+    // Away from it, and along it while touching it.
+    CHECK(door.step({0, -0.7f, 0}, {0, -1, 0}) == glm::vec3(0, -1, 0));
+    CHECK(door.step({0, -0.7f, 0}, {0.3f, -0.7f, 0}) == glm::vec3(0.3f, -0.7f, 0));
+}
+
+TEST_CASE("a door shut on a body does not hold it", "[collision][door]") {
+    const Door door;
+    SECTION("inside the leaf it walks out, on either side") {
+        CHECK(door.walk({0, 0, 0}, {0, 0.1f, 0}, 20).y == Catch::Approx(2.0f));
+        CHECK(door.walk({0, 0, 0}, {0, -0.1f, 0}, 20).y == Catch::Approx(-2.0f));
+    }
+    SECTION("close to the leaf it is not thrown back, but comes no nearer") {
+        const glm::vec3 close(0, -0.3f, 0);
+        CHECK(door.step(close, close + glm::vec3(0.1f, 0.1f, 0)).y == Catch::Approx(-0.3f));
+        CHECK(door.step(close, close + glm::vec3(0, -0.1f, 0)).y == Catch::Approx(-0.4f));
+    }
+}
+
+TEST_CASE("only the part of a face at the body's height counts", "[collision][door]") {
+    // A ramp-like face leaning away: at the feet it reaches y = 0, five up it
+    // has moved to y = 5. The body is stopped where it is one up.
+    const glm::vec3 v0(-10, 0, 0), v1(10, 0, 0), v2(0, 5, 5);
+    glm::vec3 to(0, 2, 0);
+    REQUIRE(blockStepAtSolidFace({0, -3, 0}, to, v0, v1, v2, 0.5f, 1.0f, 2.0f));
+    CHECK(to.y == Catch::Approx(0.5f));
+
+    // A floor has no side to stop anything.
+    glm::vec3 over(0, 2, 0);
+    CHECK_FALSE(blockStepAtSolidFace({0, -3, 0}, over, {-10, 0, 1.5f}, {10, 0, 1.5f},
+                                     {0, 5, 1.5f}, 0.5f, 1.0f, 2.0f));
+    CHECK(over == glm::vec3(0, 2, 0));
 }
